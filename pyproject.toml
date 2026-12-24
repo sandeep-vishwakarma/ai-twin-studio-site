@@ -1,0 +1,61 @@
+[project]
+name = "ai-twin-studio"
+version = "0.2.0"
+description = "Local Apple Silicon digital-twin video pipeline with multi-platform publishing"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "typer>=0.15",
+    "rich>=13.9",
+    "sqlmodel>=0.0.22",
+    "ollama>=0.6",
+    "httpx>=0.28",
+    "google-api-python-client>=2.150",
+    "google-auth-oauthlib>=1.2",
+    "pillow>=11.0",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "tenacity>=9.0",
+    "numpy>=2.0",
+    "opencv-python-headless>=4.10,<5",  # 5.x dropped CascadeClassifier
+    "pysubs2>=1.7",
+    "jiwer>=3.1",
+]
+
+[project.optional-dependencies]
+# Apple Silicon (MLX) models — Phase 2 voice clone + transcription QA
+mlx = [
+    "mlx-audio>=0.6",
+    "mlx-whisper>=0.4.3",
+]
+
+[project.scripts]
+twin = "src.cli:app"
+
+[dependency-groups]
+dev = ["pytest>=8.3", "ruff>=0.8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "E501"]  # en-dashes in text are intentional; ruff format owns line length
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["mlx: needs MLX models downloaded (run with -m mlx)"]
+addopts = "-m 'not mlx'"

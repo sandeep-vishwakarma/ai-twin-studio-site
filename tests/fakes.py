@@ -1,0 +1,151 @@
+"""Fakes for every external service, so agent tests never touch the network or MLX."""
+
+from collections import defaultdict
+from datetime import timedelta
+from pathlib import Path
+
+import numpy as np
+
+from src import db
+from src.audio.align import Word
+
+
+def shots_for(messages):
+    import re
+
+    from src.planner.schema import Shot, Shots
+
+    n = int(re.search(r"Give exactly (\d+) shots", messages[0]["content"]).group(1))
+    return Shots(shots=[Shot(visual_prompt=f"shot {i}", motion_prompt="slow push-in") for i in range(n)])
+
+
+def review(verdict="pass", evidence="", **overrides):
+    """A SafetyReview responder: every category gets `verdict` unless overridden."""
+    from src.agents.content_verify import CategoryVerdict, SafetyReview
+    from src.planner.schema import BaseModel  # noqa: F401  (keeps import order simple)
+    from src.safety.policy import CATEGORIES
+
+    return SafetyReview(
+        verdicts=[
+            CategoryVerdict(
+                category=c,
+                verdict=overrides.get(c, verdict),
+                evidence=evidence if c in overrides else "",
+                reason="test",
+            )
+            for c in CATEGORIES
+        ]
+    )
+
+
+class FakeLLM:
+    """Returns queued outputs per schema; records every call."""
+
+    def __init__(self, **queues):
+        self.queues = defaultdict(list, {k: list(v) for k, v in queues.items()})
+        self.queues.setdefault("Shots", [shots_for] * 50)
+        self.queues.setdefault("SafetyReview", [lambda _m: review()] * 50)
+        self.calls = []
+        self.unloaded = 0
+
+    def structured(self, system, messages, schema, temperature=None):
+        self.calls.append((schema.__name__, messages))
+        q = self.queues[schema.__name__]
+        if not q:
+            raise AssertionError(f"FakeLLM: no output queued for {schema.__name__}")
+        out = q.pop(0)
+        return out(messages) if callable(out) else out
+
+    def unload(self):
+        self.unloaded += 1
+
+
+def yt_video(vid, title, views=100_000, hours_ago=10, duration="PT45S", likes=5000, comments=300):
+    published = (db.utcnow() - timedelta(hours=hours_ago)).isoformat().replace("+00:00", "Z")
+    return {
+        "id": vid,
+        "snippet": {
+            "title": title,
+            "channelTitle": "Some Channel",
+            "publishedAt": published,
+            "tags": ["ai", "tools"],
+            "categoryId": "28",
+        },
+        "statistics": {"viewCount": str(views), "likeCount": str(likes), "commentCount": str(comments)},
+        "contentDetails": {"duration": duration},
+    }
+
+
+class FakeReader:
+    def __init__(self, chart=(), search=()):
+        self.chart, self.search = list(chart), {v["id"]: v for v in search}
+        self.searches = 0
+
+    def most_popular(self, region, category_id, max_results=50):
+        return self.chart if (region, category_id) == ("US", "28") else []
+
+    def search_recent(self, query, published_after, duration, max_results=25):
+        self.searches += 1
+        return list(self.search) if duration == "short" else []
+
+    def videos(self, ids):
+        return [self.search[i] for i in ids if i in self.search]
+
+
+class FakePublisher:
+    def __init__(self):
+        self.uploads, self.thumbs = [], []
+
+    def upload(self, path, *, title, description, tags, category_id):
+        self.uploads.append({"path": Path(path), "title": title, "description": description, "tags": tags})
+        return f"yt{len(self.uploads)}"
+
+    def set_thumbnail(self, video_id, image):
+        self.thumbs.append((video_id, Path(image)))
+
+
+class FakePhone:
+    def __init__(self):
+        self.texts, self.files, self.pending_taps, self.acks = [], [], [], []
+
+    def send_text(self, text, markup=None):
+        self.texts.append((text, markup))
+        return len(self.texts)
+
+    def send_file(self, kind, path, caption, markup=None):
+        self.files.append((kind, Path(path), caption, markup))
+        return len(self.files)
+
+    def taps(self, offset):
+        taps, self.pending_taps = self.pending_taps, []
+        return [(f"cb{i}", d) for i, d in enumerate(taps)], offset + len(taps)
+
+    def ack(self, callback_id, text):
+        self.acks.append(text)
+
+
+class FakeTTS:
+    """Speaks ~0.38 s per word; remembers what it said so FakeASR can 'hear' it."""
+
+    sample_rate = 24000
+
+    def __init__(self):
+        self.last = ""
+
+    def synthesize(self, text, ref_audio, seed=0):
+        self.last, self.seed = text, seed
+        n = int(len(text.split()) * 0.38 * self.sample_rate)
+        tone = 0.3 * np.sin(np.linspace(0, 440 * 2 * np.pi * n / self.sample_rate, n)).astype(np.float32)
+        return np.concatenate([np.zeros(2400, np.float32), tone, np.zeros(2400, np.float32)])
+
+
+class FakeASR:
+    def __init__(self, tts, garble_first=0):
+        self.tts, self.garble_first, self.calls = tts, garble_first, 0
+
+    def transcribe(self, audio):
+        self.calls += 1
+        words = self.tts.last.split()
+        if self.calls <= self.garble_first:
+            words = ["mumble"] * len(words)
+        return " ".join(words), [Word(w, i * 0.38, i * 0.38 + 0.3) for i, w in enumerate(words)]
