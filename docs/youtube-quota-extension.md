@@ -14,6 +14,7 @@ Fill in the bracketed items yourself. Everything else can be pasted as-is.
 **Google Cloud project number:** 20100152160
 **Privacy policy URL:** https://sandeep-vishwakarma.github.io/ai-twin-studio-site/site/privacy.html
 **Website:** https://sandeep-vishwakarma.github.io/ai-twin-studio-site/site/
+**Terms of service URL:** https://sandeep-vishwakarma.github.io/ai-twin-studio-site/site/terms.html
 
 **Is the API client public or internal?** Internal. It is a private desktop tool that runs on the owner's
 own computer. It has no public users and no sign-up. It is used only by the owner to publish to their own
