@@ -19,7 +19,7 @@ def chunk_words(words: list[Word], max_words: int = MAX_WORDS_PER_CHUNK) -> list
         if (
             cur is None
             or len(cur) >= max_words
-            or cur[-1].text.endswith((".", "!", "?", ",", ":", ";"))
+            or cur[-1].text.endswith((".", "!", "?", ",", ":", ";", "।"))
             or w.start - cur[-1].end > BREAK_GAP_S
         ):
             chunks.append([w])
@@ -28,11 +28,13 @@ def chunk_words(words: list[Word], max_words: int = MAX_WORDS_PER_CHUNK) -> list
     return chunks
 
 
-def build_captions(words: list[Word], width: int = 1080, height: int = 1920) -> pysubs2.SSAFile:
+def build_captions(
+    words: list[Word], width: int = 1080, height: int = 1920, font: str = "Arial Black"
+) -> pysubs2.SSAFile:
     subs = pysubs2.SSAFile()
     subs.info.update({"PlayResX": str(width), "PlayResY": str(height), "WrapStyle": "0"})
     subs.styles["Default"] = pysubs2.SSAStyle(
-        fontname="Arial Black",
+        fontname=font,
         fontsize=round(height * 0.046),
         primarycolor=pysubs2.Color(255, 255, 255),
         outlinecolor=pysubs2.Color(0, 0, 0),

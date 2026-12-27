@@ -6,8 +6,9 @@ For every newly written item (status `scripted`):
      Any `hard` match blocks the item.
   2. LLM review (local Ollama, temperature 0) of the whole item against every policy category,
      with the `soft` matches listed so it can judge them in context. A `fail` / `unsure` blocks
-     when the reviewer quotes the offending words and they really are in the content; a verdict
-     it can't ground in a quote becomes a warning shown to you at approval time.
+     only when (a) the reviewer quotes the offending words, (b) they really are in the content and
+     (c) a second, focused yes/no check on that quote confirms it. Anything less becomes a
+     warning shown to you at approval time.
   3. The upload metadata must carry the AI disclosure (IT Rules 2026, synthetic content label).
 Result: `verified` (continues to voice / approval) or `blocked` (with reasons; you are told,
 and can override after reading it with `twin unblock <id>`).
@@ -20,12 +21,15 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from src import db
+from src import channels, db, progress
 from src.agents.base import Agent, AgentResult
-from src.agents.uploader import AI_DISCLOSURE, build_metadata
+from src.agents.uploader import build_metadata
 from src.db import VideoStatus
+from src.desks import scene_text
+from src.languages import lang
 from src.llm import LLMError
 from src.planner.schema import LongScript, VideoScript
+from src.safety import similarity
 from src.safety.policy import CATEGORIES, Finding, scan
 
 
@@ -40,6 +44,17 @@ class CategoryVerdict(BaseModel):
         description="fail/unsure: the exact words from the content that cause it; pass: empty"
     )
     reason: str = Field(description="One short sentence")
+
+
+class Confirmation(BaseModel):
+    violates: bool = Field(description="true only if the quoted words clearly violate the rule")
+    explanation: str = Field(description="One short sentence")
+
+
+CONFIRM_SYSTEM = """\
+You double-check one content-safety flag for a YouTube channel published in India. Answer
+violates=true ONLY if the quoted words clearly break the rule as written. Ordinary technology
+language ("unlock a feature", "kill a process", "free tool", naming real software) does not."""
 
 
 class SafetyReview(BaseModel):
@@ -87,18 +102,34 @@ def collect_fields(video: db.Video) -> dict[str, str]:
         if seg.kind == "b_roll":
             fields[f"segment{i}.visual"] = seg.visual_prompt
             fields[f"segment{i}.motion"] = seg.motion_prompt
+            if seg.stock_query:
+                fields[f"segment{i}.stock_query"] = seg.stock_query
+            if seg.scene is not None and seg.scene.kind != "clip":  # text burned onto an information slide
+                fields[f"segment{i}.slide"] = scene_text(seg.scene)
     return fields
 
 
 class ContentVerifyAgent(Agent):
     name = "content_verify"
 
-    def review(self, fields: dict[str, str], soft: list[Finding]) -> SafetyReview:
+    def confirm(self, category: str, quote: str) -> Confirmation:
+        prompt = f"Rule — {category}: {CATEGORIES.get(category, category)}\n\nQuoted words: “{quote}”\n\nDo they violate it?"
+        return self.ctx.llm.structured(
+            CONFIRM_SYSTEM, [{"role": "user", "content": prompt}], Confirmation, temperature=0
+        )
+
+    def review(self, fields: dict[str, str], soft: list[Finding], story: bool = False) -> SafetyReview:
         cats = "\n".join(f"- {k}: {v}" for k, v in CATEGORIES.items())
         content = "\n".join(f"[{k}] {v}" for k, v in fields.items() if v.strip())
         flagged = "\n".join(f"- {f}" for f in soft) or "(none)"
         prompt = (
-            f"Content to review:\n{content}\n\n"
+            (
+                "This is a chapter of a FICTIONAL family cartoon story (adult, animal or fantasy characters). "
+                "Mild cartoon peril, slapstick and fantasy creatures are fine; judge real harm, not make-believe.\n\n"
+                if story
+                else ""
+            )
+            + f"Content to review:\n{content}\n\n"
             f"Words flagged by the keyword scan for you to judge in context:\n{flagged}\n\n"
             f"Return one verdict for each of these categories: {', '.join(CATEGORIES)}."
         )
@@ -107,26 +138,35 @@ class ContentVerifyAgent(Agent):
         )
 
     def verify(self, video: db.Video) -> tuple[bool, list[str], dict]:
+        progress.write(self.ctx.item_dir(video.id), "verifying", 0, 1, "safety & legal review")
         fields = collect_fields(video)
-        findings = scan(fields)
+        findings = scan(fields, self.s.allow_security_education)
         hard = [f for f in findings if f.severity == "hard"]
         soft = [f for f in findings if f.severity == "soft"]
         reasons = [f"rule: {f}" for f in hard]
 
-        if video.format != "community" and AI_DISCLOSURE not in build_metadata(video)[1]:
+        # The synthetic-content flag is a constant on every upload; the description line is optional.
+        if (
+            self.s.description_ai_disclosure
+            and video.format != "community"
+            and lang(video.language).disclosure not in build_metadata(video, True)[1]
+        ):
             reasons.append("legal: upload description is missing the AI-generated content disclosure")
 
         review: SafetyReview | None = None
         warnings: list[str] = []
         if not hard:  # no point asking the model about something already blocked
-            review = self.review(fields, soft)
+            review = self.review(fields, soft, story=channels.of_video(self.s, video).content_type == "story")
             blob = _norm(" ".join(fields.values()))
             for v in review.verdicts:
                 if v.verdict == "pass":
                     continue
                 line = f"review: {v.category} = {v.verdict} — {v.reason}"
-                if v.evidence.strip() and len(_norm(v.evidence)) >= 3 and _norm(v.evidence) in blob:
-                    reasons.append(f"{line} (quote: “{v.evidence.strip()}”)")
+                grounded = v.evidence.strip() and len(_norm(v.evidence)) >= 3 and _norm(v.evidence) in blob
+                if grounded and (c := self.confirm(v.category, v.evidence.strip())).violates:
+                    reasons.append(f"{line} (quote: “{v.evidence.strip()}”; confirmed: {c.explanation})")
+                elif grounded:  # a second, focused look didn't uphold it
+                    warnings.append(f"{line} (quote: “{v.evidence.strip()}”; withdrawn on re-check)")
                 else:  # a small model's hunch with nothing to point at: tell you, don't block
                     warnings.append(f"{line} (no matching quote in the content)")
             seen = {v.category for v in review.verdicts}
@@ -141,11 +181,40 @@ class ContentVerifyAgent(Agent):
         }
         return not reasons, reasons, report
 
-    def run(self) -> AgentResult:
+    def _near_copy(self, v: db.Video) -> tuple[str, str]:
+        """Near-identical to another script on the network? First time: send it back for a rewrite
+        with a different angle ("rewrite"). Still too close after that: block it ("blocked").
+        ("", "") = original enough."""
+        other, score = similarity.most_similar(self.s, v)
+        if score < similarity.SIMILAR:
+            return "", ""
         with db.session(self.s.db_path) as ses:
-            items = db.videos_with_status(ses, VideoStatus.scripted)
+            if not v.artifacts.get("rewrite_for_similarity"):
+                (self.ctx.item_dir(v.id) / "chapters_partial.json").unlink(missing_ok=True)
+                db.set_video_status(
+                    ses, v.id, VideoStatus.planned,
+                    artifacts={"rewrite_for_similarity": other, "similarity": score},
+                    note=f"{score:.0%} the same as #{other} — rewriting with a different angle",
+                )  # fmt: skip
+                return "rewrite", f"♻️ #{v.id} was {score:.0%} the same as #{other}; sent back for a new angle"
+            db.set_video_status(
+                ses, v.id, VideoStatus.blocked,
+                error=f"duplicate: still {score:.0%} the same as #{other} after a rewrite (YouTube penalises "
+                "near-identical videos across channels)",
+            )  # fmt: skip
+        return "blocked", f"🚫 blocked #{v.id}: still {score:.0%} the same as #{other} after a rewrite"
+
+    def run(self) -> AgentResult:
+        stopped = channels.stopped(self.s)  # paused channels: nothing is checked or made for them
+        with db.session(self.s.db_path) as ses:
+            items = [v for v in db.videos_with_status(ses, VideoStatus.scripted) if v.channel not in stopped]
         passed, blocked, notes = 0, 0, []
         for v in items:
+            outcome, note = self._near_copy(v)
+            if outcome:
+                notes.append(note)
+                blocked += outcome == "blocked"
+                continue
             try:
                 ok, reasons, report = self.verify(v)
             except LLMError as e:  # reviewer unavailable/invalid → retry next cycle, never pass silently

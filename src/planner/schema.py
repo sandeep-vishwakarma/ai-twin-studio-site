@@ -49,7 +49,10 @@ class Narration(BaseModel):
     """What the LLM writes; code splits `sentences` into timed segments (planner.segmenter)."""
 
     title: str = Field(description="Platform title, max 70 characters, honest")
-    description: str = Field(description="2–3 sentence description")
+    description: str = Field(
+        description="YouTube description written to the viewer: 2–3 sentences on what they will learn and "
+        "why it matters. Not a note about the video itself (no 'visuals of…', 'script for…', 'footage')"
+    )
     hashtags: list[str] = Field(description="3–6 hashtags without the # sign")
     sentences: list[str] = Field(description="The spoken script, one sentence per item, 10–16 words each")
 
@@ -60,11 +63,37 @@ class ChapterNarration(BaseModel):
     )
 
 
+SceneKind = Literal[
+    "clip", "title", "bullets", "stat", "compare", "steps", "checklist", "alert", "quote", "timeline"
+]
+
+
+class Scene(BaseModel):
+    """What the viewer sees during one line: real footage (clip) or an information slide.
+    Slide text is in the voice-over's language; code checks numbers against the line (src/desks)."""
+
+    kind: SceneKind = Field(default="clip", description="clip = stock footage; anything else = a slide")
+    heading: str = Field(default="", description="slide heading, at most 6 words")
+    items: list[str] = Field(
+        default_factory=list, description="bullets / steps / checklist / timeline / alert entries, at most 4"
+    )
+    value: str = Field(default="", description="stat: the big number with its unit, as said in the line")
+    label: str = Field(default="", description="stat: what the number measures; quote: who said it")
+    columns: list[str] = Field(default_factory=list, description="compare: column headers, first one empty")
+    rows: list[list[str]] = Field(
+        default_factory=list, description="compare: rows of [feature, value, value]"
+    )
+
+
 class Shot(BaseModel):
     visual_prompt: str = Field(
         description="One striking still image: subject, setting, lighting, style. No text, logos, real people."
     )
     motion_prompt: str = Field(description="One camera move and one subject motion")
+    stock_query: str = Field(
+        description="2–4 plain words to search a stock-video library for this shot, e.g. 'typing laptop night'"
+    )
+    scene: Scene = Field(default_factory=Scene, description="clip, or the information slide for this line")
 
 
 class Shots(BaseModel):
@@ -84,13 +113,18 @@ class Segment(BaseModel):
         description="b_roll only: how the keyframe should move (camera move + subject motion). "
         "Empty string for avatar."
     )
+    stock_query: str = Field(default="", description="b_roll only: 2–4 words to search stock footage")
+    scene: Scene | None = None  # an information slide instead of footage (None / clip = stock footage)
 
 
 class VideoScript(BaseModel):
     """A short, or a long video flattened into one segment list for voicing."""
 
     title: str = Field(description="Platform title, max 70 characters, no clickbait lies")
-    description: str = Field(description="2–3 sentence description")
+    description: str = Field(
+        description="YouTube description written to the viewer: 2–3 sentences on what they will learn and "
+        "why it matters. Not a note about the video itself (no 'visuals of…', 'script for…', 'footage')"
+    )
     hashtags: list[str] = Field(description="3–6 hashtags without the # sign")
     segments: list[Segment]
 

@@ -1,5 +1,6 @@
 """Fakes for every external service, so agent tests never touch the network or MLX."""
 
+import re
 from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
@@ -16,7 +17,12 @@ def shots_for(messages):
     from src.planner.schema import Shot, Shots
 
     n = int(re.search(r"Give exactly (\d+) shots", messages[0]["content"]).group(1))
-    return Shots(shots=[Shot(visual_prompt=f"shot {i}", motion_prompt="slow push-in") for i in range(n)])
+    return Shots(
+        shots=[
+            Shot(visual_prompt=f"shot {i}", motion_prompt="slow push-in", stock_query=f"laptop desk {i}")
+            for i in range(n)
+        ]
+    )
 
 
 def review(verdict="pass", evidence="", **overrides):
@@ -38,6 +44,60 @@ def review(verdict="pass", evidence="", **overrides):
     )
 
 
+def claims_ok():
+    from src.agents.post_maker import ClaimsReview
+
+    return ClaimsReview(claims=[])
+
+
+def confirmation(violates):
+    from src.agents.content_verify import Confirmation
+
+    return Confirmation(violates=violates, explanation="test")
+
+
+def routes_to_first_channel(messages):
+    """Default router answer: every story to the first channel listed, fit 8."""
+    from src.agents.router import Route, Routes
+
+    text = messages[-1]["content"]
+    first = re.search(r"^- ([\w-]+):", text, re.M).group(1)
+    stories = text.split("Stories:", 1)[1]
+    return Routes(
+        routes=[Route(n=int(n), channel=first, fit=8) for n in re.findall(r"^\[(\d+)\]", stories, re.M)]
+    )
+
+
+def reel_insights(messages):
+    from src.agents.reels import ReelInsight, ReelInsights
+
+    n = len(re.findall(r"^\[(\d+)\]", messages[-1]["content"], re.M))
+    return ReelInsights(reels=[
+        ReelInsight(n=i, topic=f"Our take on breakout {i}", hook_style="warning", format="list", angle="more useful", fit=8)
+        for i in range(1, n + 1)
+    ])  # fmt: skip
+
+
+class FakeFeeds:
+    """Google Trends / RSS without the network."""
+
+    def __init__(self, trends=(), feeds=None):
+        self.trends, self.feeds = list(trends), feeds or {}
+
+    def google_trends(self, geo="IN"):
+        return list(self.trends) if geo == "IN" else []
+
+    def rss(self, url):
+        return list(self.feeds.get(url, []))
+
+
+def _same_lines(messages):
+    from src.agents.post_maker import PolishedLines
+
+    text = messages[0]["content"]
+    return PolishedLines(sentences=[m.group(1) for m in re.finditer(r"^\d+\. (.*)$", text, re.M)])
+
+
 class FakeLLM:
     """Returns queued outputs per schema; records every call."""
 
@@ -45,11 +105,21 @@ class FakeLLM:
         self.queues = defaultdict(list, {k: list(v) for k, v in queues.items()})
         self.queues.setdefault("Shots", [shots_for] * 50)
         self.queues.setdefault("SafetyReview", [lambda _m: review()] * 50)
+        self.queues.setdefault("Confirmation", [lambda _m: confirmation(True)] * 50)
+        self.queues.setdefault("ClaimsReview", [lambda _m: claims_ok()] * 200)
+        self.queues.setdefault("Routes", [routes_to_first_channel] * 50)
+        self.queues.setdefault("ReelInsights", [reel_insights] * 50)
+        # the slide designer: by default an empty design, so the line stays footage
+        self.queues.setdefault("Scene", [lambda _m: _empty_scene()] * 500)
+        # the Hindi editor: by default returns the lines unchanged
+        self.queues.setdefault("PolishedLines", [_same_lines] * 500)
         self.calls = []
+        self.systems = []  # the system prompt of each call, in step with `calls`
         self.unloaded = 0
 
     def structured(self, system, messages, schema, temperature=None):
         self.calls.append((schema.__name__, messages))
+        self.systems.append(system)
         q = self.queues[schema.__name__]
         if not q:
             raise AssertionError(f"FakeLLM: no output queued for {schema.__name__}")
@@ -84,7 +154,7 @@ class FakeReader:
     def most_popular(self, region, category_id, max_results=50):
         return self.chart if (region, category_id) == ("US", "28") else []
 
-    def search_recent(self, query, published_after, duration, max_results=25):
+    def search_recent(self, query, published_after, duration, max_results=25, language="en"):
         self.searches += 1
         return list(self.search) if duration == "short" else []
 
@@ -96,8 +166,32 @@ class FakePublisher:
     def __init__(self):
         self.uploads, self.thumbs = [], []
 
-    def upload(self, path, *, title, description, tags, category_id):
-        self.uploads.append({"path": Path(path), "title": title, "description": description, "tags": tags})
+    def upload(
+        self,
+        path,
+        *,
+        title,
+        description,
+        tags,
+        category_id,
+        privacy="private",
+        language="en",
+        synthetic=True,
+        made_for_kids=False,
+    ):
+        self.uploads.append(
+            {
+                "path": Path(path),
+                "title": title,
+                "description": description,
+                "tags": tags,
+                "privacy": privacy,
+                "language": language,
+                "synthetic": synthetic,
+                "category": category_id,
+                "made_for_kids": made_for_kids,
+            }
+        )
         return f"yt{len(self.uploads)}"
 
     def set_thumbnail(self, video_id, image):
@@ -149,3 +243,20 @@ class FakeASR:
         if self.calls <= self.garble_first:
             words = ["mumble"] * len(words)
         return " ".join(words), [Word(w, i * 0.38, i * 0.38 + 0.3) for i, w in enumerate(words)]
+
+
+def _empty_scene():
+    from src.planner.schema import Scene
+
+    return Scene(kind="clip")
+
+
+class FakeResearch:
+    """Stands in for src.research: returns `data` (None = research off), records the queries."""
+
+    def __init__(self, data: dict | None = None):
+        self.data, self.queries = data, []
+
+    def run(self, llm, query, lang, cache, client=None):
+        self.queries.append((query, lang))
+        return self.data

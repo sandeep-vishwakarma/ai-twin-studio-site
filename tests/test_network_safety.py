@@ -1,0 +1,384 @@
+"""Phase 1 safety: veto-window auto-publish, kill switch, duplicate guard, auto-pause, scheduler,
+maintenance."""
+
+import contextlib
+from datetime import timedelta
+from unittest.mock import MagicMock
+
+from src import channels, db, scheduler
+from src.agents.content_verify import ContentVerifyAgent
+from src.agents.guardian import GuardianAgent
+from src.agents.maintenance import MaintenanceAgent
+from src.agents.manager import Manager
+from src.agents.uploader import UploaderAgent
+from src.db import VideoStatus
+from src.safety import similarity
+from tests.factories import make_plan, make_script
+
+
+def _rendered(settings, tmp_path, channel="main-en", fmt="short"):
+    final = tmp_path / f"final_{channel}.mp4"
+    final.write_bytes(b"x")
+    with db.session(settings.db_path) as ses:
+        v = db.create_video(ses, None, fmt, make_plan().model_dump(), "en", channel)
+        db.set_video_status(
+            ses,
+            v.id,
+            VideoStatus.rendered,
+            script=make_script().model_dump(),
+            artifacts={"final_video": str(final)},
+        )
+        return v.id
+
+
+def _status(settings, vid):
+    with db.session(settings.db_path) as ses:
+        return ses.get(db.Video, vid).status
+
+
+def test_veto_window_publishes_after_the_window_unless_rejected(make_ctx, settings, tmp_path):
+    channels.update(settings, "main-en", {"publish_mode": "veto_window", "veto_minutes": 60})
+    ctx = make_ctx()
+    m = Manager(ctx)
+    keep, drop = _rendered(settings, tmp_path), _rendered(settings, tmp_path)
+    m.report = []
+    assert m.request_approvals() == 2
+    caption = ctx.overrides["notifier"].files[0][2]
+    assert "Publishes automatically at" in caption and "IST" in caption
+    assert m.auto_approve_due() == 0  # window still open
+    m.apply_decision("reject", drop)
+    with db.session(settings.db_path) as ses:  # an hour later
+        v = ses.get(db.Video, keep)
+        v.artifacts = {**v.artifacts, "auto_publish_at": (db.utcnow() - timedelta(minutes=1)).isoformat()}
+        ses.add(v)
+    assert m.auto_approve_due() == 1
+    assert _status(settings, keep) == VideoStatus.approved and _status(settings, drop) == VideoStatus.rejected
+    with db.session(settings.db_path) as ses:
+        last = ses.exec(
+            db.select(db.VideoEvent).where(db.VideoEvent.video_id == keep).order_by(db.VideoEvent.id.desc())
+        ).first()
+        assert last.actor == "autopilot (veto window passed)"
+
+
+def test_manual_channels_and_community_posts_always_wait_for_you(make_ctx, settings, tmp_path):
+    channels.update(settings, "main-en", {"publish_mode": "manual"})
+    m = Manager(make_ctx())
+    vid = _rendered(settings, tmp_path)
+    m.report = []
+    m.request_approvals()
+    with db.session(settings.db_path) as ses:
+        assert "auto_publish_at" not in ses.get(db.Video, vid).artifacts
+        community = db.create_video(ses, None, "community", make_plan("community").model_dump())
+    assert m._auto_publish_at(community) is None
+
+
+def test_auto_publish_spaces_uploads_and_respects_pause(make_ctx, settings, tmp_path):
+    channels.update(settings, "main-en", {"publish_mode": "auto", "min_upload_gap_hours": 3})
+    m = Manager(make_ctx())
+    m.report = []
+    first, second = _rendered(settings, tmp_path), _rendered(settings, tmp_path)
+    m.request_approvals()
+    assert m.auto_approve_due() == 1  # the second waits: one upload per 3 h per channel
+    assert {_status(settings, first), _status(settings, second)} == {
+        VideoStatus.approved,
+        VideoStatus.awaiting_approval,
+    }
+    channels.update(settings, "main-en", {"paused_reason": "testing"})
+    result = UploaderAgent(m.ctx).run()
+    assert "paused" in " ".join(result.notes) and not m.ctx.overrides["youtube_publisher"].uploads
+
+
+def test_telegram_commands_pause_and_resume_channels(make_ctx, settings):
+    ctx = make_ctx()
+    phone = ctx.overrides["notifier"]
+    phone.pending_taps = ["cmd:/pause main-en", "cmd:/channels"]
+    m = Manager(ctx)
+    m.report = []
+    m.read_decisions()
+    assert channels.get(settings, "main-en").paused_reason == "paused from Telegram"
+    assert "Channels (priority order)" in phone.texts[-1][0]
+    assert m.command("/resume daily story latest story daily stories").startswith("▶")
+    assert channels.get(settings, "main-en").paused_reason == ""
+    m.command("/stop")
+    assert not channels.active(settings)
+    m.command("/start")
+    assert "No channel" in m.command("/pause nope")
+
+
+def test_near_copy_is_rewritten_once_then_blocked(make_ctx, settings):
+    script = make_script().model_dump()
+    with db.session(settings.db_path) as ses:
+        original = db.create_video(ses, None, "short", make_plan().model_dump(), "hi", "aiguru-hi").id
+        db.set_video_status(ses, original, VideoStatus.published, script=script)
+        copy = db.create_video(ses, None, "short", make_plan().model_dump(), "en", "main-en").id
+        db.set_video_status(ses, copy, VideoStatus.scripted, script=script)
+    agent = ContentVerifyAgent(make_ctx())
+    result = agent.run()
+    assert _status(settings, copy) == VideoStatus.planned and "new angle" in result.notes[0]
+    with db.session(settings.db_path) as ses:
+        assert ses.get(db.Video, copy).artifacts["rewrite_for_similarity"] == original
+        db.set_video_status(ses, copy, VideoStatus.scripted, script=script)  # the rewrite came out the same
+    agent.run()
+    assert _status(settings, copy) == VideoStatus.blocked
+
+
+def test_similarity_scores_rewrites_high_and_different_scripts_low():
+    a = "open your phone settings and tap battery to see which apps drain power in the background every day"
+    b = "open your phone settings and tap battery to see which apps drain power in the background each day"
+    c = "two factor authentication protects your email and bank account from hackers in just two minutes"
+    assert similarity.jaccard(similarity.shingles(a), similarity.shingles(b)) > similarity.SIMILAR
+    assert similarity.jaccard(similarity.shingles(a), similarity.shingles(c)) == 0
+
+
+def test_guardian_pauses_on_repeated_blocks_and_removed_uploads(make_ctx, settings):
+    ctx = make_ctx()
+    with db.session(settings.db_path) as ses:
+        for _ in range(3):
+            v = db.create_video(ses, None, "short", make_plan().model_dump(), "en", "main-en")
+            db.set_video_status(ses, v.id, VideoStatus.blocked, error="rule: x")
+    result = GuardianAgent(ctx).run()
+    assert channels.get(settings, "main-en").paused_reason.startswith("3 items blocked")
+    assert "PAUSED" in result.notes[0]
+
+    channels.update(settings, "aiguru-hi", {"enabled": True})
+    with db.session(settings.db_path) as ses:
+        v = db.create_video(ses, None, "short", make_plan().model_dump(), "hi", "aiguru-hi")
+        db.set_video_status(ses, v.id, VideoStatus.published)
+        ses.add(
+            db.Publication(
+                video_id=v.id,
+                platform="youtube",
+                external_id="gone1",
+                status="published",
+                published_at=db.utcnow(),
+            )
+        )
+        db.kv_set(ses, "guardian_yt_check", "")
+    yt = MagicMock()
+    yt.videos().list().execute.return_value = {"items": []}  # YouTube no longer has it
+    pub = MagicMock()
+    pub.yt = yt
+    ctx.overrides["youtube_publisher:aiguru-hi"] = pub
+    GuardianAgent(ctx).run()
+    assert "removed from YouTube" in channels.get(settings, "aiguru-hi").paused_reason
+
+
+def test_scheduler_fills_guaranteed_shorts_in_priority_order_then_extras(settings):
+    channels.update(
+        settings,
+        "aiguru-hi",
+        {
+            "enabled": True,
+            "min_shorts_per_day": 1,
+            "shorts_per_day": 3,
+            "long_per_week": 0,
+            "community_per_week": 0,
+        },
+    )
+    channels.update(
+        settings,
+        "main-en",
+        {"min_shorts_per_day": 1, "shorts_per_day": 3, "long_per_week": 0, "community_per_week": 0},
+    )
+    channels.reorder(settings, ["main-en", "aiguru-hi"])
+    short = scheduler.item_cost_minutes(settings)["short"]
+    settings.daily_compute_hours = (short * 3.5) / 60  # room for 3 Shorts
+    sched = scheduler.build(settings)
+    # both get their guaranteed one; the single extra goes to the top-ranked channel
+    assert sched.plan == {"main-en": {"short": 2}, "aiguru-hi": {"short": 1}}
+    settings.daily_compute_hours = (short * 1.5) / 60  # room for 1
+    sched = scheduler.build(settings)
+    assert sched.plan == {"main-en": {"short": 1}} and sched.skipped[0][0] == "AIguruHindi"
+    channels.update(settings, "aiguru-hi", {"boost_until": (db.utcnow() + timedelta(days=1)).isoformat()})
+    assert scheduler.build(settings).plan == {"aiguru-hi": {"short": 1}}  # boosted: treated as rank 0
+
+
+def test_maintenance_cleans_published_work_files_and_backs_up(make_ctx, settings):
+    with db.session(settings.db_path) as ses:
+        v = db.create_video(ses, None, "short", make_plan().model_dump())
+        db.set_video_status(ses, v.id, VideoStatus.published)
+    folder = settings.videos_path / f"{v.id:05d}"
+    (folder / "segments").mkdir(parents=True)
+    (folder / "segments" / "seg_01.wav").write_bytes(b"0" * 1000)
+    (folder / "final.mp4").write_bytes(b"0" * 500)
+    (folder / "script.json").write_text("{}")
+    agent = MaintenanceAgent(make_ctx())
+    assert agent.clean_up() == 0  # just published: kept for 3 days
+    assert agent.clean_up(now=db.utcnow() + timedelta(days=4)) == 1000
+    assert (folder / "final.mp4").exists() and (folder / "script.json").exists()
+    assert agent.clean_up(now=db.utcnow() + timedelta(days=31)) == 500
+    assert (folder / "script.json").exists()
+    backup = agent.backup()
+    assert backup.exists() and backup.stat().st_size > 0
+
+
+def test_paused_channel_items_are_not_written_voiced_or_rendered(make_ctx, settings):
+    from src.agents.post_maker import PostMakerAgent
+
+    with db.session(settings.db_path) as ses:
+        v = db.create_video(ses, None, "short", make_plan().model_dump(), "en", "main-en")
+        db.set_video_status(ses, v.id, VideoStatus.voiced, script=make_script().model_dump())
+    channels.update(settings, "main-en", {"paused_reason": "testing"})
+    PostMakerAgent(make_ctx()).run()
+    assert _status(settings, v.id) == VideoStatus.voiced  # untouched while paused
+
+
+def test_uploads_wait_when_the_api_quota_is_used_up(make_ctx, settings, tmp_path):
+    vid = _rendered(settings, tmp_path)
+    with db.session(settings.db_path) as ses:
+        db.set_video_status(ses, vid, VideoStatus.approved)
+        db.quota_spend(ses, settings.youtube_daily_units - 1000)  # less than one upload left
+    ctx = make_ctx()
+    result = UploaderAgent(ctx).run()
+    assert not ctx.overrides["youtube_publisher"].uploads and _status(settings, vid) == VideoStatus.approved
+    assert "quota for today is used up" in " ".join(result.notes)
+
+
+def test_youtube_quota_errors_postpone_instead_of_failing(make_ctx, settings, tmp_path):
+    vid = _rendered(settings, tmp_path)
+    with db.session(settings.db_path) as ses:
+        db.set_video_status(ses, vid, VideoStatus.approved)
+    ctx = make_ctx()
+
+    def refuse(*a, **k):
+        raise RuntimeError(
+            '<HttpError 403 "The request cannot be completed because you have exceeded your quota." reason: quotaExceeded>'
+        )
+
+    ctx.overrides["youtube_publisher"].upload = refuse
+    result = UploaderAgent(ctx).run()
+    assert _status(settings, vid) == VideoStatus.approved and "refused more uploads" in " ".join(result.notes)
+
+
+def test_a_backlog_uploads_in_channel_priority_order(make_ctx, settings, tmp_path):
+    channels.update(settings, "aiguru-hi", {"enabled": True})
+    channels.reorder(settings, ["aiguru-hi", "main-en"])  # the Hindi channel is your top priority
+    older = _rendered(settings, tmp_path, "main-en")  # made first, lower priority
+    newer = _rendered(settings, tmp_path, "aiguru-hi")
+    with db.session(settings.db_path) as ses:
+        for vid in (older, newer):
+            db.set_video_status(ses, vid, VideoStatus.approved)
+        # room for exactly one upload today
+        db.quota_spend(ses, settings.youtube_daily_units - db.COST["upload"] - 1)
+    UploaderAgent(make_ctx()).run()
+    assert _status(settings, newer) == VideoStatus.published  # top channel first, despite being newer
+    assert _status(settings, older) == VideoStatus.approved  # waits for the reset
+
+
+def test_running_out_of_upload_quota_never_stops_production(settings):
+    channels.update(
+        settings,
+        "main-en",
+        {"min_shorts_per_day": 3, "shorts_per_day": 3, "long_per_week": 0, "community_per_week": 0},
+    )
+    settings.youtube_daily_units, settings.youtube_scan_reserve_units = 6_000, 2_500  # room for 2 uploads
+    sched = scheduler.build(settings)
+    assert sched.upload_slots == 2 and sched.plan == {"main-en": {"short": 3}}  # all 3 made; 1 waits
+
+
+def test_maintenance_deletes_third_party_youtube_data_after_30_days(make_ctx, settings):
+    old = db.utcnow() - timedelta(days=31)
+    with db.session(settings.db_path) as ses:
+        ses.add(db.TrendItem(yt_id="old", title="t", published_at=old, updated_at=old))
+        ses.add(db.TrendItem(yt_id="new", title="t", published_at=db.utcnow()))
+        ses.add(
+            db.TrendingReel(yt_id="r_old", channel="main-en", title="t", published_at=old, updated_at=old)
+        )
+    assert MaintenanceAgent(make_ctx()).purge_third_party() == 2
+    with db.session(settings.db_path) as ses:
+        assert [t.yt_id for t in ses.exec(db.select(db.TrendItem))] == ["new"]
+
+
+def test_optional_backlog_limit_counts_the_queue_not_published_videos(settings, tmp_path):
+    channels.update(
+        settings,
+        "main-en",
+        {"min_shorts_per_day": 2, "shorts_per_day": 2, "long_per_week": 0, "community_per_week": 0},
+    )
+    settings.upload_backlog_limit = 2
+    with db.session(settings.db_path) as ses:  # yesterday's two uploads are done: they don't block today
+        for _ in range(2):
+            v = db.create_video(ses, None, "short", make_plan().model_dump(), "hi", "aiguru-hi")
+            db.set_video_status(ses, v.id, VideoStatus.published)
+    assert scheduler.build(settings).plan == {"main-en": {"short": 2}}
+    with db.session(settings.db_path) as ses:  # one waiting in the queue: only one more is started
+        v = db.create_video(ses, None, "short", make_plan().model_dump(), "hi", "aiguru-hi")
+        db.set_video_status(ses, v.id, VideoStatus.rendered)
+    assert scheduler.build(settings).plan == {"main-en": {"short": 1}}
+
+
+def test_a_late_render_cannot_revive_a_video_you_skipped():
+    from src.db import StatusLocked, may_change
+
+    assert not may_change(VideoStatus.published, "you (phone)")  # published is final for everyone
+    assert not may_change(VideoStatus.rejected, "post_maker")
+    assert may_change(VideoStatus.rejected, "you (portal)")  # your Retry still works
+    assert may_change(VideoStatus.voiced, "post_maker")
+    assert issubclass(StatusLocked, RuntimeError)
+
+
+def test_rejected_video_stays_rejected_when_the_agent_finishes(settings):
+    with db.session(settings.db_path) as ses:
+        v = db.create_video(ses, None, "short", make_plan().model_dump())
+        db.set_video_status(ses, v.id, VideoStatus.voiced)
+        with db.acting_as("you (portal)"):
+            db.set_video_status(ses, v.id, VideoStatus.rejected)
+    with (
+        db.session(settings.db_path) as ses,
+        db.acting_as("post_maker"),
+        contextlib.suppress(db.StatusLocked),
+    ):
+        db.set_video_status(ses, v.id, VideoStatus.rendered)
+    assert _status(settings, v.id) == VideoStatus.rejected
+
+
+def test_uploader_never_uploads_a_second_copy(make_ctx, settings, tmp_path):
+    vid = _rendered(settings, tmp_path)
+    with db.session(settings.db_path) as ses:
+        db.set_video_status(ses, vid, VideoStatus.approved)
+        ses.add(
+            db.Publication(
+                video_id=vid,
+                platform="youtube",
+                external_id="X1",
+                url="https://youtu.be/X1",
+                status="published",
+            )
+        )
+    ctx = make_ctx()
+    result = UploaderAgent(ctx).run()
+    assert not ctx.overrides["youtube_publisher"].uploads
+    assert _status(settings, vid) == VideoStatus.published and "already on YouTube" in " ".join(result.notes)
+
+
+def test_queued_replacement_uploads_first_and_hides_the_old_copy(make_ctx, settings, tmp_path):
+    from unittest.mock import MagicMock
+
+    from src.agents.uploader import pending_replacements, queue_replacement
+
+    vid = _rendered(settings, tmp_path)
+    with db.session(settings.db_path) as ses:
+        db.set_video_status(ses, vid, VideoStatus.published)
+        ses.add(
+            db.Publication(
+                video_id=vid,
+                platform="youtube",
+                external_id="OLD1",
+                url="https://youtu.be/OLD1",
+                status="published",
+            )
+        )
+    queue_replacement(settings, vid, "OLD1")
+    ctx = make_ctx()
+    pub = ctx.overrides["youtube_publisher"]
+    pub.yt = MagicMock()
+    pub.yt.videos().list().execute.return_value = {
+        "items": [{"status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}}]
+    }
+    result = UploaderAgent(ctx).run()
+    assert len(pub.uploads) == 1 and not pending_replacements(settings)
+    body = pub.yt.videos().update.call_args.kwargs["body"]
+    assert body == {"id": "OLD1", "status": {"selfDeclaredMadeForKids": False, "privacyStatus": "private"}}
+    with db.session(settings.db_path) as ses:
+        assert ses.get(db.Video, vid).artifacts["youtube_url"] == "https://youtu.be/yt1"
+    assert "replaced" in " ".join(result.notes)

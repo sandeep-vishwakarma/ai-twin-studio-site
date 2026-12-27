@@ -66,3 +66,17 @@ def test_status_changes_are_logged_with_actor(dbp):
             ("blocked", "content_verify"),
         ]
         assert events[-1].note == "children (hard) in title"
+
+
+def test_script_edited_in_place_is_saved(dbp):
+    """Live bug: a cleaned script was mutated in place, passed back, and silently not saved."""
+    with db.session(dbp) as s:
+        vid = db.create_video(s, None).id
+        db.set_video_status(s, vid, "scripted", script={"segments": [{"narration": "faster! 💻"}]})
+    with db.session(dbp) as s:
+        v = s.get(db.Video, vid)
+        script = v.script
+        script["segments"][0]["narration"] = "faster!"
+        db.set_video_status(s, vid, "scripted", script=script)
+    with db.session(dbp) as s:
+        assert s.get(db.Video, vid).script["segments"][0]["narration"] == "faster!"

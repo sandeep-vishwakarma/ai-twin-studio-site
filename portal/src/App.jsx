@@ -1,66 +1,64 @@
-import { NavLink, Route, Routes } from "react-router-dom";
-import { Activity, Bot, Film, Flame, LayoutDashboard, Library as LibraryIcon } from "lucide-react";
+import { useState } from "react";
+import { NavLink, Route, Routes, useLocation } from "react-router-dom";
+import { Toaster } from "./components/toast.jsx";
+import { CommandPalette, NAV, Sidebar, Topbar, usePaletteHotkey, useTheme } from "./components/shell.jsx";
+import Network from "./pages/Network.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
 import ContentList from "./pages/ContentList.jsx";
 import ContentDetail from "./pages/ContentDetail.jsx";
 import Trends from "./pages/Trends.jsx";
 import Library from "./pages/Library.jsx";
 import ActivityPage from "./pages/Activity.jsx";
+import Control from "./pages/Control.jsx";
+import Settings from "./pages/Settings.jsx";
+import Production from "./pages/Production.jsx";
+import Learning from "./pages/Learning.jsx";
+import Channels from "./pages/Channels.jsx";
+import ChannelPage from "./pages/ChannelPage.jsx";
+import Reels from "./pages/Reels.jsx";
 
-const NAV = [
-  { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
-  { to: "/content", label: "Posts & videos", icon: Film },
-  { to: "/trends", label: "Trends", icon: Flame },
-  { to: "/library", label: "Topic library", icon: LibraryIcon },
-  { to: "/activity", label: "Agents & history", icon: Activity },
-];
+function MobileNav() {
+  return (
+    <nav className="flex gap-1 overflow-x-auto bg-[#0b1020] p-2 lg:hidden">
+      {NAV.flatMap((g) => g.items).map(({ to, label, end }) => (
+        <NavLink key={to} to={to} end={end} className={({ isActive }) => `whitespace-nowrap rounded-lg px-3 py-1.5 text-sm ${isActive ? "bg-white/15 text-white" : "text-slate-300"}`}>{label}</NavLink>
+      ))}
+    </nav>
+  );
+}
 
 export default function App() {
+  const [palette, setPalette] = useState(false);
+  const [theme, toggleTheme] = useTheme();
+  const loc = useLocation();
+  usePaletteHotkey(setPalette);
   return (
     <div className="flex min-h-screen">
-      <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col bg-slate-900 p-4 text-slate-300 md:flex">
-        <div className="mb-8 flex items-center gap-2 px-2 text-white">
-          <Bot className="h-6 w-6 text-indigo-400" />
-          <div>
-            <div className="font-semibold leading-tight">AI Twin Studio</div>
-            <div className="text-xs text-slate-400">content portal</div>
-          </div>
-        </div>
-        <nav className="space-y-1">
-          {NAV.map(({ to, label, icon: Icon, end }) => (
-            <NavLink
-              key={to}
-              to={to}
-              end={end}
-              className={({ isActive }) =>
-                `flex items-center gap-3 rounded-lg px-3 py-2 text-sm ${isActive ? "bg-slate-800 text-white" : "hover:bg-slate-800/60 hover:text-white"}`
-              }
-            >
-              <Icon className="h-4 w-4" /> {label}
-            </NavLink>
-          ))}
-        </nav>
-        <div className="mt-auto px-2 text-xs text-slate-500">Auto-refreshes every 5 s · local only</div>
-      </aside>
+      <Sidebar onPalette={() => setPalette(true)} />
       <div className="min-w-0 flex-1">
-        <nav className="flex gap-1 overflow-x-auto bg-slate-900 p-2 md:hidden">
-          {NAV.map(({ to, label, end }) => (
-            <NavLink key={to} to={to} end={end} className={({ isActive }) => `whitespace-nowrap rounded px-3 py-1.5 text-sm ${isActive ? "bg-slate-700 text-white" : "text-slate-300"}`}>
-              {label}
-            </NavLink>
-          ))}
-        </nav>
-        <main className="mx-auto max-w-7xl p-4 md:p-8">
+        <MobileNav />
+        <Topbar onPalette={() => setPalette(true)} theme={theme} toggleTheme={toggleTheme} />
+        <main key={loc.pathname} className="animate-fade-up mx-auto max-w-[1400px] p-4 md:p-8">
           <Routes>
-            <Route path="/" element={<Dashboard />} />
+            <Route path="/" element={<Network />} />
+            <Route path="/analytics" element={<Dashboard />} />
+            <Route path="/channels" element={<Channels />} />
+            <Route path="/channels/:slug" element={<ChannelPage />} />
+            <Route path="/production" element={<Production />} />
             <Route path="/content" element={<ContentList />} />
             <Route path="/content/:id" element={<ContentDetail />} />
+            <Route path="/reels" element={<Reels />} />
             <Route path="/trends" element={<Trends />} />
             <Route path="/library" element={<Library />} />
+            <Route path="/learning" element={<Learning />} />
+            <Route path="/control" element={<Control />} />
             <Route path="/activity" element={<ActivityPage />} />
+            <Route path="/settings" element={<Settings />} />
           </Routes>
         </main>
       </div>
+      <CommandPalette open={palette} setOpen={setPalette} />
+      <Toaster />
     </div>
   );
 }

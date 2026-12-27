@@ -76,12 +76,82 @@ def run(
     every: Annotated[float, typer.Option(help="minutes between cycles")] = 30,
 ) -> None:
     """Manager: run one full cycle of all agents (or loop forever)."""
+    db.current_actor.set("manager")
     m = _manager()
     if loop:
         console.print(f"Manager running every {every:g} min — Ctrl-C to stop")
         m.run_forever(every)
     for line in m.cycle():
         console.print(line)
+
+
+@app.command()
+def learn(action: Annotated[str, typer.Argument(help="status | train | use-base")] = "status") -> None:
+    """Self-improvement: lessons learned, training data collected, fine-tuned model status."""
+    from src import finetune, learning
+
+    s = get_settings()
+    if action == "train":
+        db.current_actor.set("you (cli)")
+        entry = finetune.run(s, log=console.print)
+        console.print(entry)
+        return
+    if action == "use-base":
+        finetune.use_base(s)
+        console.print("[green]✓[/] writing with the base model again")
+        return
+    st = finetune.status(s)
+    console.print(
+        f"Training data: [bold]{st['examples']}[/] / {st['needed']} approved examples "
+        f"({'ready' if st['ready'] else 'collecting'}) · base {st['base_model']}"
+    )
+    console.print(
+        f"Active fine-tuned model: {st['active_adapter'] or 'none (Ollama ' + s.ollama_model + ')'}"
+    )
+    for h in st["history"]:
+        console.print(
+            f"  {h['version']}  base {h['base_score']:.2f} → tuned {h['tuned_score']:.2f}  promoted={h['promoted']}"
+        )
+    from src import channels
+
+    for ch in channels.all_channels(s):
+        if ls := learning.lessons(s, ch.slug):
+            console.print(f"Lessons ({ch.name}):")
+            for line in ls:
+                console.print(f"  • {line}")
+
+
+@app.command()
+def approvals() -> None:
+    """Quick pass (autopilot runs it every minute): your Telegram taps → upload approved videos."""
+    db.current_actor.set("manager")  # automated, not you (taps are still recorded as "you (phone)")
+    for line in _manager().quick():
+        console.print(line)
+
+
+@app.command()
+def autopilot(
+    action: Annotated[str, typer.Argument(help="on | off | status")] = "status",
+    every: Annotated[int, typer.Option(help="minutes between Manager cycles")] = 30,
+) -> None:
+    """Run the agents in the background with macOS launchd (survives closing the terminal and reboots)."""
+    from src import autopilot as ap
+
+    s = get_settings()
+    if action == "on":
+        jobs = ap.install(s, every)
+        console.print(
+            f"[green]✓[/] autopilot on: {', '.join(jobs)} — Manager every {every} min, approvals every minute"
+        )
+        console.print(
+            f"  logs: {s.data_path / 'logs'} · portal: http://127.0.0.1:8100 · stop: twin autopilot off"
+        )
+    elif action == "off":
+        removed = ap.uninstall()
+        console.print(f"[green]✓[/] autopilot off ({', '.join(removed) or 'nothing was installed'})")
+    else:
+        for name, state in ap.status().items():
+            console.print(f"  {name:<10} {state}")
 
 
 @app.command()
@@ -193,13 +263,65 @@ def portal(port: Annotated[int, typer.Option(help="port on localhost")] = 8100) 
     uvicorn.run(create_app(), host="127.0.0.1", port=port, log_level="warning")
 
 
+@app.command("telegram-setup")
+def telegram_setup() -> None:
+    """Link your Telegram: finds the chat you messaged your bot from, saves it to .env, sends a test."""
+    import re
+
+    import httpx
+
+    from src.config import PROJECT_ROOT
+    from src.services.telegram import Telegram
+
+    s = get_settings()
+    if not s.telegram_bot_token:
+        console.print("[red]✗[/] put TELEGRAM_BOT_TOKEN=... in .env first (from @BotFather)")
+        raise typer.Exit(1)
+    api = f"https://api.telegram.org/bot{s.telegram_bot_token}/"
+    me = httpx.get(api + "getMe", timeout=20).json()
+    if not me.get("ok"):
+        console.print(f"[red]✗[/] Telegram rejected the token: {me.get('description')}")
+        raise typer.Exit(1)
+    bot = me["result"]["username"]
+    updates = httpx.get(api + "getUpdates", timeout=20).json().get("result", [])
+    chats = [
+        u["message"]["chat"] for u in updates if u.get("message", {}).get("chat", {}).get("type") == "private"
+    ]
+    if not chats:
+        console.print(
+            f"[yellow]![/] open https://t.me/{bot} in Telegram, tap Start (or send “hi”), then run this again"
+        )
+        raise typer.Exit(1)
+    chat = chats[-1]
+    env = PROJECT_ROOT / ".env"
+    text = env.read_text()
+    line = f"TELEGRAM_CHAT_ID={chat['id']}"
+    text = (
+        re.sub(r"^TELEGRAM_CHAT_ID=.*$", line, text, flags=re.M)
+        if "TELEGRAM_CHAT_ID=" in text
+        else text + f"\n{line}\n"
+    )
+    env.write_text(text)
+    Telegram(s.telegram_bot_token, str(chat["id"])).send_text(
+        "✅ AI Twin Studio is linked. Finished videos will arrive here with Approve / Reject buttons."
+    )
+    console.print(
+        f"[green]✓[/] linked @{bot} to {chat.get('first_name', '')} (chat {chat['id']}) — check Telegram"
+    )
+
+
 @app.command("auth-youtube")
-def auth_youtube() -> None:
-    """Sign in to the channel's Google account once (opens your browser)."""
+def auth_youtube(
+    channel: Annotated[
+        str, typer.Option("--channel", "--lang", help="channel slug (see `twin channel list`)")
+    ] = "main-en",
+) -> None:
+    """Sign in once per channel (opens your browser — pick the right channel in Google's chooser)."""
+    from src import channels
     from src.services.youtube import YouTubeConfigError, YouTubePublisher
 
     s = get_settings()
-    pub = YouTubePublisher.from_settings(s)
+    pub = YouTubePublisher.from_channel(s, channels.get(s, channel))
     try:
         pub.authorize(interactive=True)
         ch = pub.channel()
@@ -207,6 +329,45 @@ def auth_youtube() -> None:
         console.print(f"[red]✗[/] {e}")
         raise typer.Exit(1) from e
     console.print(f"[green]✓[/] signed in — uploads will go to “{ch['snippet']['title']}”")
+
+
+@app.command("clean-descriptions")
+def clean_descriptions(
+    extra: Annotated[
+        list[str] | None, typer.Option("--id", help="also clean this video id (main-en channel)")
+    ] = None,
+) -> None:
+    """Remove the 'AI-generated content: …' line from the descriptions of videos already on YouTube."""
+    from sqlmodel import select
+
+    from src.languages import LANGS
+    from src.services.youtube import YouTubeConfigError, YouTubePublisher
+
+    s = get_settings()
+    with db.session(s.db_path) as ses:
+        channel_of = {v.id: v.channel for v in ses.exec(select(db.Video))}
+        pubs = ses.exec(
+            select(db.Publication).where(
+                db.Publication.platform == "youtube", db.Publication.status == "published"
+            )
+        ).all()
+    ids: dict[str, list[str]] = {}
+    for p in pubs:
+        if p.external_id:
+            ids.setdefault(channel_of.get(p.video_id) or "main-en", []).append(p.external_id)
+    ids.setdefault("main-en", []).extend(extra or [])
+    for code, vids in ids.items():
+        pub = YouTubePublisher.from_settings(s, code)
+        for vid in dict.fromkeys(vids):
+            try:
+                changed = pub.remove_from_description(vid, [lang.disclosure for lang in LANGS.values()])
+            except YouTubeConfigError as e:
+                console.print(f"[yellow]–[/] {vid} ({code}): {e}")
+                continue
+            except Exception as e:  # e.g. this channel's sign-in lacks the edit permission
+                console.print(f"[red]✗[/] {vid} ({code}): {e} — run `twin auth-youtube --channel {code}`")
+                continue
+            console.print(f"[green]✓[/] {vid} ({code}): {'line removed' if changed else 'already clean'}")
 
 
 @app.command()
@@ -241,3 +402,93 @@ def status() -> None:
 
 if __name__ == "__main__":
     app()
+
+
+# --- the channel network ---------------------------------------------------------------------
+
+channel_app = typer.Typer(help="Your channels: list, add, rank, language, pause.", no_args_is_help=True)
+app.add_typer(channel_app, name="channel")
+
+
+@channel_app.command("list")
+def channel_list() -> None:
+    """Channels in priority order (1 = made first)."""
+    from src import channels
+
+    s = get_settings()
+    table = Table("#", "slug", "name", "language", "on", "shorts/day", "long/wk", "voice", "status")
+    for ch in channels.all_channels(s):
+        table.add_row(
+            str(ch.priority_rank), ch.slug, ch.name, ch.language, "✓" if ch.enabled else "–",
+            f"{ch.min_shorts_per_day}–{ch.shorts_per_day}", str(ch.long_per_week), ch.voice_mode,
+            f"paused: {ch.paused_reason}" if ch.paused_reason else "active",
+        )  # fmt: skip
+    console.print(table)
+
+
+@channel_app.command("add")
+def channel_add(
+    slug: str,
+    name: str,
+    niche: Annotated[str, typer.Option(help="what the channel is about")],
+    language: Annotated[str, typer.Option(help="hi (default) or en")] = "hi",
+    rank: Annotated[int, typer.Option(help="priority, 1 = made first")] = 100,
+) -> None:
+    """Add a channel (off until you sign it in and enable it)."""
+    from src import channels
+    from src.languages import LANGS
+
+    s = get_settings()
+    if language not in LANGS:
+        raise typer.BadParameter(f"language must be one of {', '.join(LANGS)}")
+    channels.all_channels(s)  # seeds the original channels first
+    with db.session(s.db_path) as ses:
+        if ses.get(db.Channel, slug):
+            raise typer.BadParameter(f"{slug} already exists")
+        main = ses.get(db.Channel, "aiguru-hi")
+        ses.add(db.Channel(
+            slug=slug, name=name, niche=niche, language=language, priority_rank=rank, enabled=False,
+            audience=LANGS[language].audience, presenter_name=main.presenter_name if main else "",
+            intro=main.intro if main else "", token_file=f"youtube_token_{slug}.json",
+        ))  # fmt: skip
+    console.print(f"[green]✓[/] added {name} ({slug}) — sign it in: twin auth-youtube --channel {slug}")
+
+
+@channel_app.command("set")
+def channel_set(slug: str, field: str, value: str) -> None:
+    """Change one setting, e.g. `twin channel set aiguru-hi shorts_per_day 2`."""
+    from src import channels
+
+    s = get_settings()
+    if field not in channels.EDITABLE:
+        raise typer.BadParameter(f"editable fields: {', '.join(sorted(channels.EDITABLE))}")
+    msg = channels.update(s, channels.get(s, slug).slug, {field: value})
+    console.print(f"[green]✓[/] {msg}")
+
+
+@channel_app.command("rank")
+def channel_rank(slug: str, rank: int) -> None:
+    """Move a channel in your priority order (1 = made first)."""
+    channel_set(slug, "priority_rank", str(rank))
+
+
+@channel_app.command("lang")
+def channel_lang(slug: str, language: str) -> None:
+    """Change a channel's language (new videos only)."""
+    channel_set(slug, "language", language)
+
+
+@channel_app.command("pause")
+def channel_pause(slug: str, reason: Annotated[str, typer.Argument()] = "paused by you") -> None:
+    from src import channels
+
+    s = get_settings()
+    console.print(f"[yellow]⏸[/] {channels.update(s, channels.get(s, slug).slug, {'paused_reason': reason})}")
+
+
+@channel_app.command("resume")
+def channel_resume(slug: str) -> None:
+    from src import channels
+
+    s = get_settings()
+    console.print(f"[green]▶[/] {channels.update(s, channels.get(s, slug).slug, {'paused_reason': ''})}")

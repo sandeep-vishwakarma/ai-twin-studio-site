@@ -1,6 +1,7 @@
 """YouTube Data API v3: reading trends (API key) and publishing (OAuth as the channel owner)."""
 
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,9 @@ log = logging.getLogger(__name__)
 UPLOAD_SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
+    # edit your own uploads (titles / descriptions) — tokens from before this was added keep working
+    # for uploads; `twin auth-youtube` asks again to add it
+    "https://www.googleapis.com/auth/youtube.force-ssl",
 ]
 # Plan §6: every upload made with the digital twin is declared as altered/synthetic content.
 # Deliberately a constant, not a parameter — no code path may upload without it.
@@ -57,9 +61,16 @@ class YouTubeReader:
         return resp.get("items", [])
 
     def search_recent(
-        self, query: str, published_after: datetime, duration: str, max_results: int = 25
+        self,
+        query: str,
+        published_after: datetime,
+        duration: str,
+        max_results: int = 25,
+        language: str = "en",
+        region: str | None = None,
     ) -> list[str]:
         """Most-viewed video ids for `query` since `published_after`. duration: short | medium | long."""
+        extra = {"regionCode": region} if region else {}
         resp = (
             self.yt.search()
             .list(
@@ -69,12 +80,54 @@ class YouTubeReader:
                 order="viewCount",
                 publishedAfter=_iso(published_after),
                 videoDuration=duration,
-                relevanceLanguage="en",
+                relevanceLanguage=language,
                 maxResults=max_results,
+                **extra,
             )
             .execute()
         )
         return [it["id"]["videoId"] for it in resp.get("items", []) if it.get("id", {}).get("videoId")]
+
+    def channel_info(self, ref: str) -> dict | None:
+        """A creator's channel by id (UC…) or @handle: {id, title, uploads, subscribers}. 1 unit."""
+        key = (
+            {"id": ref} if ref.startswith("UC") else {"forHandle": ref if ref.startswith("@") else f"@{ref}"}
+        )
+        items = (
+            self.yt.channels()
+            .list(part="snippet,contentDetails,statistics", **key)
+            .execute()
+            .get("items", [])
+        )
+        if not items:
+            return None
+        it = items[0]
+        return {
+            "id": it["id"],
+            "title": it["snippet"]["title"],
+            "uploads": it["contentDetails"]["relatedPlaylists"]["uploads"],
+            "subscribers": int(it.get("statistics", {}).get("subscriberCount", 0) or 0),
+        }
+
+    def playlist_videos(self, playlist_id: str, max_results: int = 25) -> list[str]:
+        """Newest video ids of a playlist (a channel's uploads). 1 unit."""
+        resp = (
+            self.yt.playlistItems()
+            .list(part="contentDetails", playlistId=playlist_id, maxResults=max_results)
+            .execute()
+        )
+        return [it["contentDetails"]["videoId"] for it in resp.get("items", [])]
+
+    def subscribers(self, channel_ids: list[str]) -> dict[str, int]:
+        """Subscriber counts by channel id (hidden counts come back as 0). 1 unit per 50."""
+        out: dict[str, int] = {}
+        for i in range(0, len(channel_ids), 50):
+            resp = self.yt.channels().list(part="statistics", id=",".join(channel_ids[i : i + 50])).execute()
+            out |= {
+                it["id"]: int(it.get("statistics", {}).get("subscriberCount", 0) or 0)
+                for it in resp.get("items", [])
+            }
+        return out
 
     def videos(self, ids: list[str]) -> list[dict]:
         out: list[dict] = []
@@ -98,12 +151,17 @@ class YouTubePublisher:
         self._yt = service
 
     @classmethod
-    def from_settings(cls, s) -> "YouTubePublisher":
-        return cls(
-            s.secrets_path / "youtube_client_secret.json",
-            s.secrets_path / "youtube_token.json",
-            s.youtube_account,
-        )
+    def from_channel(cls, s, ch) -> "YouTubePublisher":
+        """One sign-in per channel, stored in that channel's token file."""
+        from src.channels import token_path
+
+        return cls(s.secrets_path / "youtube_client_secret.json", token_path(s, ch), s.youtube_account)
+
+    @classmethod
+    def from_settings(cls, s, slug: str = "main-en") -> "YouTubePublisher":
+        from src import channels
+
+        return cls.from_channel(s, channels.get(s, slug))
 
     def authorize(self, interactive: bool = False):
         from google.auth.transport.requests import Request
@@ -111,10 +169,12 @@ class YouTubePublisher:
 
         creds = None
         if self.token_path.exists():
-            creds = Credentials.from_authorized_user_file(str(self.token_path), UPLOAD_SCOPES)
+            # the scopes this token was granted (asking for more on refresh would fail)
+            creds = Credentials.from_authorized_user_file(str(self.token_path))
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
-        if not creds or not creds.valid:
+        missing = bool(creds and interactive and not creds.has_scopes(UPLOAD_SCOPES))
+        if not creds or not creds.valid or missing:
             if not interactive:
                 raise YouTubeConfigError("YouTube not authorised — run `twin auth-youtube` once")
             if not self.client_secrets.exists():
@@ -123,7 +183,11 @@ class YouTubePublisher:
 
             flow = InstalledAppFlow.from_client_secrets_file(str(self.client_secrets), UPLOAD_SCOPES)
             creds = flow.run_local_server(
-                port=0, login_hint=self.account, prompt="consent", access_type="offline"
+                # select_account: lets you pick which channel (Brand Account) this sign-in uploads to
+                port=0,
+                login_hint=self.account,
+                prompt="consent select_account",
+                access_type="offline",
             )
         self.token_path.parent.mkdir(parents=True, exist_ok=True)
         self.token_path.write_text(creds.to_json())
@@ -144,7 +208,19 @@ class YouTubePublisher:
             raise YouTubeConfigError(f"{self.account} has no YouTube channel yet — create one first")
         return items[0]
 
-    def upload(self, path: Path, *, title: str, description: str, tags: list[str], category_id: str) -> str:
+    def upload(
+        self,
+        path: Path,
+        *,
+        title: str,
+        description: str,
+        tags: list[str],
+        category_id: str,
+        privacy: str = "private",
+        language: str = "en",
+        synthetic: bool = CONTAINS_SYNTHETIC_MEDIA,
+        made_for_kids: bool = False,
+    ) -> str:
         from googleapiclient.http import MediaFileUpload
 
         body = {
@@ -153,12 +229,13 @@ class YouTubePublisher:
                 "description": description[:5000],
                 "tags": tags[:30],
                 "categoryId": category_id,
-                "defaultLanguage": "en",
+                "defaultLanguage": language,
+                "defaultAudioLanguage": language,
             },
             "status": {
-                "privacyStatus": "public",
-                "selfDeclaredMadeForKids": False,
-                "containsSyntheticMedia": CONTAINS_SYNTHETIC_MEDIA,
+                "privacyStatus": privacy,
+                "selfDeclaredMadeForKids": made_for_kids,
+                "containsSyntheticMedia": synthetic,
             },
         }
         media = MediaFileUpload(str(path), mimetype="video/mp4", chunksize=8 * 1024 * 1024, resumable=True)
@@ -167,6 +244,27 @@ class YouTubePublisher:
         while response is None:
             _, response = request.next_chunk(num_retries=5)
         return response["id"]
+
+    def remove_from_description(self, video_id: str, lines: list[str]) -> bool:
+        """Drop these paragraphs from an uploaded video's description. True if it changed."""
+        items = self.yt.videos().list(part="snippet", id=video_id).execute().get("items", [])
+        if not items:
+            raise YouTubeConfigError(f"video {video_id} not found on this channel")
+        snippet = items[0]["snippet"]
+        old = snippet.get("description", "")
+        new = old
+        for line in lines:
+            new = new.replace(line, "")
+        new = re.sub(r"\n{3,}", "\n\n", new).strip()
+        if new == old.strip():
+            return False
+        keep = ("title", "categoryId", "tags", "defaultLanguage", "defaultAudioLanguage")
+        body = {
+            "id": video_id,
+            "snippet": {k: snippet[k] for k in keep if k in snippet} | {"description": new},
+        }
+        self.yt.videos().update(part="snippet", body=body).execute()
+        return True
 
     def set_thumbnail(self, video_id: str, image: Path) -> None:
         from googleapiclient.http import MediaFileUpload

@@ -33,10 +33,26 @@ class Telegram:
         return cls(s.telegram_bot_token, s.telegram_chat_id)
 
     def _call(self, method: str, files: dict | None = None, **params: Any) -> Any:
-        if files:
-            resp = self.http.post(method, data={k: _form(v) for k, v in params.items()}, files=files)
-        else:
-            resp = self.http.post(method, json=params)
+        for attempt in (1, 2):
+            try:
+                if files:
+                    for _, (_, fh, *_rest) in files.items():
+                        fh.seek(0)  # a retry must re-send the whole file
+                    # Fresh connection for uploads: a reused idle keep-alive socket that Telegram already
+                    # closed fails mid-upload with "Broken pipe".
+                    resp = self.http.post(
+                        method,
+                        data={k: _form(v) for k, v in params.items()},
+                        files=files,
+                        headers={"Connection": "close"},
+                        timeout=httpx.Timeout(30, write=300, read=300),
+                    )
+                else:
+                    resp = self.http.post(method, json=params)
+                break
+            except httpx.TransportError:
+                if attempt == 2:
+                    raise
         payload = resp.json()
         if not payload.get("ok"):
             raise RuntimeError(f"telegram {method}: {payload.get('description')}")
@@ -57,17 +73,25 @@ class Telegram:
             params["reply_markup"] = markup
         with path.open("rb") as f:
             method = {"video": "sendVideo", "photo": "sendPhoto"}[kind]
-            return self._call(method, files={kind: (path.name, f)}, **params)["message_id"]
+            mime = "video/mp4" if kind == "video" else "image/jpeg"
+            return self._call(method, files={kind: (path.name, f, mime)}, **params)["message_id"]
 
     def taps(self, offset: int) -> tuple[list[tuple[str, str]], int]:
-        """Button taps since `offset`: ([(callback_id, data), …], next_offset)."""
-        updates = self._call("getUpdates", offset=offset, timeout=0, allowed_updates=["callback_query"])
-        taps: list[tuple[str, str]] = []
+        """Button taps and typed /commands since `offset`: ([(callback_id, data), …], next_offset).
+        A command comes back as (None, "cmd:/pause aiguru-hi"). Only your own chat is trusted."""
+        updates = self._call(
+            "getUpdates", offset=offset, timeout=0, allowed_updates=["callback_query", "message"]
+        )
+        taps: list[tuple[str | None, str]] = []
         for u in updates:
             offset = max(offset, u["update_id"] + 1)
             cq = u.get("callback_query")
             if cq and str(cq.get("message", {}).get("chat", {}).get("id")) == self.chat_id:
                 taps.append((cq["id"], cq.get("data", "")))
+            msg = u.get("message") or {}
+            text = (msg.get("text") or "").strip()
+            if text.startswith("/") and str(msg.get("chat", {}).get("id")) == self.chat_id:
+                taps.append((None, f"cmd:{text}"))
         return taps, offset
 
     def ack(self, callback_id: str, text: str) -> None:

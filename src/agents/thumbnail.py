@@ -13,8 +13,8 @@ FONT_CANDIDATES = [
 ]
 
 
-def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    for path in FONT_CANDIDATES:
+def _font(size: int, preferred: str | None = None) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for path in ([preferred] if preferred else []) + FONT_CANDIDATES:
         if Path(path).exists():
             return ImageFont.truetype(path, size)
     return ImageFont.load_default(size)
@@ -44,7 +44,9 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
     return lines
 
 
-def render_thumbnail(text: str, out: Path, background: Path | None = None) -> Path:
+def render_thumbnail(
+    text: str, out: Path, background: Path | None = None, font_path: str | None = None
+) -> Path:
     if background and background.exists():
         img = Image.open(background).convert("RGB")
         img = img.resize((SIZE[0], round(img.height * SIZE[0] / img.width)))
@@ -56,7 +58,7 @@ def render_thumbnail(text: str, out: Path, background: Path | None = None) -> Pa
     text = text.upper().strip()
     size = 150
     while size > 60:  # shrink until it fits in at most 3 lines
-        font = _font(size)
+        font = _font(size, font_path)
         lines = _wrap(draw, text, font, SIZE[0] - 120)
         if len(lines) <= 3 and all(draw.textlength(ln, font=font) <= SIZE[0] - 120 for ln in lines):
             break

@@ -1,7 +1,9 @@
 """Phase 2 — voice a script segment by segment with QA, then build the timeline and captions.
 
 Each segment is synthesised on its own and checked with Whisper; if the word error
-rate is above `max_wer` it is re-generated with a new seed (best attempt kept). The
+rate is above `max_wer` it is re-generated with a new seed (best attempt kept). If it still
+fails, `rephrase` (when given) rewrites the sentence into something easier to say and that is
+voiced instead — the new wording is reported in `VoiceResult.rewritten` so the script can be updated. The
 voiced segments are joined with short gaps, and their real durations become the
 timeline that the video stage cuts avatar / b-roll shots to.
 
@@ -11,7 +13,8 @@ words.json, captions.ass.
 
 import json
 import wave
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +31,18 @@ class VoiceQAError(RuntimeError):
     pass
 
 
+def _slide_kept(seg, text: str) -> bool:
+    """A slide stays if the line is unchanged, or reworded in a way that still says what it shows."""
+    scene = getattr(seg, "scene", None)
+    if not scene:
+        return False
+    if text == seg.narration:
+        return True
+    from src.desks import slide_survives
+
+    return slide_survives(scene, text)
+
+
 @dataclass
 class VoiceResult:
     voice: Path
@@ -36,6 +51,7 @@ class VoiceResult:
     captions: Path
     duration_s: float
     worst_wer: float
+    rewritten: dict[int, str] = field(default_factory=dict)  # segment index (0-based) → new narration
 
     def artifacts(self) -> dict:
         return {
@@ -65,15 +81,42 @@ def write_wav(path: Path, audio: np.ndarray, sr: int) -> None:
         f.writeframes(pcm.tobytes())
 
 
+def _read_wav(path: Path) -> tuple[np.ndarray, int]:
+    with wave.open(str(path)) as f:
+        frames = f.readframes(f.getnframes())
+        return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32767, f.getframerate()
+
+
+def _cached_section(meta_path: Path, wav_path: Path, narration: str, max_wer: float, voice: str = ""):
+    """((score, audio, words, attempts), sample_rate) for a section already voiced with this exact text
+    in this same voice (switching to your own voice re-voices everything)."""
+    try:
+        meta = json.loads(meta_path.read_text())
+        if meta["narration"] != narration or meta.get("voice", "") != voice or not wav_path.exists():
+            return None
+        audio, sr = _read_wav(wav_path)
+        words = [Word(**w) for w in meta["words"]]
+        return (meta["wer"], audio, words, meta["attempts"]), sr
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def voice_script(
     script: VideoScript,
-    ref_audio: Path,
+    ref_audio: Path | None,
     out_dir: Path,
     tts: TTSEngine,
     asr: ASREngine,
     max_wer: float = 0.15,
     attempts: int = 3,
+    language: str = "en",
+    on_progress: Callable[[int, int], None] | None = None,
+    rephrase: Callable[[str, int], str | None] | None = None,
+    rewrites: int = 3,
 ) -> VoiceResult:
+    voice_id = (
+        f"{type(tts).__name__}:{getattr(tts, 'model_id', '')}:{getattr(tts, 'voice', '')}:{ref_audio or ''}"
+    )
     seg_dir = out_dir / "segments"
     seg_dir.mkdir(parents=True, exist_ok=True)
 
@@ -84,26 +127,62 @@ def voice_script(
     sr = tts.sample_rate
     worst = 0.0
 
-    for i, seg in enumerate(script.segments, start=1):
-        seg_path = seg_dir / f"seg_{i:02d}.wav"
-        best: tuple[float, np.ndarray, list[Word], int] | None = None
+    hard_limit = min(0.45, max_wer * 2)  # a section this bad always fails
+    borderline_allowed = max(1, len(script.segments) // 20)  # up to 5% may sit between the two limits
+    borderline: list[int] = []
+    rewritten: dict[int, str] = {}
+
+    def voice_text(text: str, best):
         for attempt in range(attempts):
-            audio = trim_silence(tts.synthesize(seg.narration, ref_audio, seed=attempt), tts.sample_rate)
-            sr = tts.sample_rate
-            write_wav(seg_path, audio, sr)
+            audio = trim_silence(tts.synthesize(text, ref_audio, seed=attempt), tts.sample_rate)
+            write_wav(seg_path, audio, tts.sample_rate)
             heard_text, heard_words = asr.transcribe(seg_path)
-            score = wer(seg.narration, heard_text)
+            score = wer(text, heard_text, language)
             if best is None or score < best[0]:
-                best = (score, audio, heard_words, attempt + 1)
+                best = (score, audio, heard_words, attempt + 1, text)
             if score <= max_wer:
                 break
-        score, audio, heard_words, used = best
+        return best
+
+    for i, seg in enumerate(script.segments, start=1):
+        if on_progress:
+            on_progress(i - 1, len(script.segments))
+        seg_path = seg_dir / f"seg_{i:02d}.wav"
+        meta_path = seg_path.with_suffix(".json")
+        best: tuple[float, np.ndarray, list[Word], int, str] | None = None
+        cached = _cached_section(meta_path, seg_path, seg.narration, max_wer, voice_id)
+        if cached:  # voiced and checked on an earlier attempt — reuse instead of re-voicing
+            (c_score, c_audio, c_words, c_used), sr = cached
+            best = (c_score, c_audio, c_words, c_used, seg.narration)
+        else:
+            best = voice_text(seg.narration, None)
+            sr = tts.sample_rate
+        # Still failing: say it differently (split squashed names, drop acronyms, simpler words).
+        tried = {seg.narration}
+        for r in range(rewrites if rephrase else 0):
+            if best[0] <= max_wer:
+                break
+            new = rephrase(best[4], r)
+            if not new or new in tried:
+                continue
+            tried.add(new)
+            best = voice_text(new, best)
+            sr = tts.sample_rate
+        score, audio, heard_words, used, text = best
+        if text != seg.narration:
+            rewritten[i - 1] = text
         if score > max_wer:
-            raise VoiceQAError(
-                f"segment {i}: word error rate {score:.0%} after {attempts} attempts "
-                f"(limit {max_wer:.0%}) — text: {seg.narration!r}"
-            )
+            borderline.append(i)
+            if score > hard_limit or len(borderline) > borderline_allowed:
+                raise VoiceQAError(
+                    f"segment {i}: word error rate {score:.0%} after {attempts} attempts "
+                    f"(limit {max_wer:.0%}; {len(borderline)} borderline section(s)) — text: {text!r}"
+                )
         write_wav(seg_path, audio, sr)  # the kept attempt may not be the last one written
+        meta_path.write_text(json.dumps({
+            "narration": text, "voice": voice_id, "wer": score, "attempts": used, "sample_rate": sr,
+            "words": [w.to_dict() for w in heard_words],
+        }, ensure_ascii=False))  # fmt: skip
         worst = max(worst, score)
 
         duration = len(audio) / sr
@@ -113,15 +192,18 @@ def voice_script(
                 "kind": seg.kind,
                 "start": round(offset, 3),
                 "end": round(offset + duration, 3),
-                "narration": seg.narration,
+                "narration": text,
                 "visual_prompt": seg.visual_prompt,
                 "motion_prompt": seg.motion_prompt,
+                "stock_query": seg.stock_query,
+                # a slide was checked against the written line; if QA reworded it, show footage instead
+                "scene": seg.scene.model_dump() if _slide_kept(seg, text) else None,
                 "audio": str(seg_path),
                 "wer": round(score, 3),
                 "attempts": used,
             }
         )
-        all_words += [w.shifted(offset) for w in align_words(seg.narration, heard_words)]
+        all_words += [w.shifted(offset) for w in align_words(text, heard_words)]
 
         pieces.append(audio)
         offset += duration
@@ -136,4 +218,4 @@ def voice_script(
     words_path = out_dir / "words.json"
     words_path.write_text(json.dumps([w.to_dict() for w in all_words], indent=2))
     captions_path = write_captions(all_words, out_dir / "captions.ass")
-    return VoiceResult(voice_path, timeline_path, words_path, captions_path, offset, worst)
+    return VoiceResult(voice_path, timeline_path, words_path, captions_path, offset, worst, rewritten)

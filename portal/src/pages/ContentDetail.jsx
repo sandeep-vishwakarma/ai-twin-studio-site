@@ -1,8 +1,12 @@
+import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { ArrowLeft, Check, ExternalLink, ShieldAlert, ShieldCheck, Unlock, X } from "lucide-react";
+import { ArrowLeft, Ban, Check, Copy, ExternalLink, Link2, RotateCcw, ShieldAlert, ShieldCheck, Unlock, X } from "lucide-react";
 import { fileUrl, useAction, useApi } from "../api.js";
 import { Ago, Empty, Format, Loading, Status } from "../components/ui.jsx";
 import { EventList } from "./Dashboard.jsx";
+import { clock, fromNow, ProductionCard } from "../components/production.jsx";
+import { ReasonChips, RejectButton } from "../components/reject.jsx";
+import { ChannelBadge, ChannelPicker, useChannels } from "../components/channels.jsx";
 
 export default function ContentDetail() {
   const { id } = useParams();
@@ -29,7 +33,7 @@ function Detail({ v }) {
       <header className="card flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="mb-1 flex items-center gap-2">
-            <Format value={v.format} /> <Status value={v.status} /> <span className="text-xs text-slate-500">#{v.id} · created <Ago value={v.created_at} /> · updated <Ago value={v.updated_at} /></span>
+            <Format value={v.format} /> <ChannelBadge slug={v.channel} /> <Status value={v.status} /> <span className="text-xs text-slate-500">#{v.id} · created <Ago value={v.created_at} /> · updated <Ago value={v.updated_at} /></span>
           </div>
           <h1 className="text-xl font-bold">{v.title}</h1>
           {v.youtube_url && (
@@ -37,13 +41,20 @@ function Detail({ v }) {
               {v.youtube_url} <ExternalLink className="h-3 w-3" />
             </a>
           )}
+          {v.auto_publish_at && (
+            <p className="mt-2 rounded bg-amber-50 p-2 text-sm text-amber-900">
+              ⏱ Publishes automatically {fromNow(v.auto_publish_at)} ({clock(v.auto_publish_at)}) unless you reject it.
+            </p>
+          )}
           {v.error && <p className="mt-2 rounded bg-rose-50 p-2 text-sm text-rose-700">{v.error}</p>}
+          {v.status === "rejected" && !v.reject_reason && <div className="mt-2"><ReasonChips id={v.id} /></div>}
+          {v.reject_reason && <p className="mt-2 text-sm text-slate-500">Rejected because: <b>{v.reject_reason.replace("_", " ")}</b></p>}
         </div>
         <div className="flex flex-wrap gap-2">
           {v.status === "awaiting_approval" && (
             <>
               <button className="btn-primary" onClick={() => act("approve")}><Check className="h-4 w-4" /> {v.format === "community" ? "Mark posted" : "Approve"}</button>
-              <button className="btn-danger" onClick={() => act("reject")}><X className="h-4 w-4" /> Reject</button>
+              <RejectButton id={v.id} />
             </>
           )}
           {v.status === "blocked" && (
@@ -51,15 +62,22 @@ function Detail({ v }) {
               <Unlock className="h-4 w-4" /> Unblock after review
             </button>
           )}
+          {["failed", "blocked", "rejected"].includes(v.status) && (
+            <button className="btn-ghost" onClick={() => act("retry")}><RotateCcw className="h-4 w-4" /> Retry</button>
+          )}
+          {!["published", "rejected"].includes(v.status) && (
+            <button className="btn-ghost text-slate-500" onClick={() => window.confirm("Skip this item? It won't be made or uploaded.") && act("skip")}><Ban className="h-4 w-4" /> Skip</button>
+          )}
         </div>
-        {action.data?.message && <div className="w-full text-sm text-emerald-700">{action.data.message}</div>}
-        {action.error && <div className="w-full text-sm text-rose-700">{action.error.message}</div>}
       </header>
+
+      <Tracker id={v.id} />
 
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
           <Media files={files} format={v.format} />
-          {v.format === "community" ? <CommunityPost post={v.script} /> : <Script segments={segments} timing={timing} script={v.script} />}
+          {timing.length > 0 && <Timeline timing={timing} />}
+          {v.format === "community" ? <CommunityPost v={v} /> : <Script segments={segments} timing={timing} script={v.script} />}
         </div>
         <div className="space-y-6">
           <Verify report={v.verify_report} warnings={v.artifacts?.verify_warnings} />
@@ -68,10 +86,94 @@ function Detail({ v }) {
             <EventList events={v.events} showVideo={false} />
           </section>
           <Plan plan={v.plan} topic={v.topic} sources={v.trend_sources} />
+          <Research path={v.artifacts?.research} />
+          <Credits path={v.artifacts?.stock_credits} />
           <Files files={files} artifacts={v.artifacts} pubs={v.publications} />
         </div>
       </div>
     </>
+  );
+}
+
+function Tracker({ id }) {
+  const q = useApi("/production", { refetchInterval: 4000 });
+  const item = q.data?.items.find((i) => i.id === id);
+  return item ? <ProductionCard item={item} compact /> : null;
+}
+
+function Timeline({ timing }) {
+  const total = timing[timing.length - 1].end || 1;
+  const color = (wer) => (wer <= 0.05 ? "bg-emerald-400" : wer <= 0.1 ? "bg-lime-400" : wer <= 0.2 ? "bg-amber-400" : "bg-rose-400");
+  return (
+    <section className="card">
+      <div className="label mb-2">Timeline · {total.toFixed(0)} s · colour = voice accuracy</div>
+      <div className="flex h-10 w-full overflow-hidden rounded-lg border border-slate-200">
+        {timing.map((t, i) => (
+          <div
+            key={i}
+            className={`${color(t.wer ?? 0)} border-r border-white/70 px-1 text-[10px] leading-10 text-slate-800`}
+            style={{ width: `${((t.end - t.start) / total) * 100}%` }}
+            title={`#${i + 1} ${t.start.toFixed(1)}–${t.end.toFixed(1)}s · WER ${Math.round((t.wer ?? 0) * 100)}% · ${t.attempts ?? 1} take(s)\n${t.narration}`}
+          >
+            {i + 1}
+          </div>
+        ))}
+      </div>
+      <div className="mt-2 flex gap-3 text-xs text-slate-500">
+        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-emerald-400" />≤5%</span>
+        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-lime-400" />≤10%</span>
+        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-amber-400" />≤20%</span>
+        <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-rose-400" />&gt;20% word errors</span>
+      </div>
+    </section>
+  );
+}
+
+function Research({ path }) {
+  const q = useApi(path ? `/file?path=${encodeURIComponent(path)}` : null, { enabled: !!path, refetchInterval: false });
+  const facts = q.data?.facts || [];
+  if (!path || !q.data) return null;
+  return (
+    <section className="card text-sm">
+      <div className="label mb-1">Research · verified facts</div>
+      <p className="mb-2 text-xs text-slate-500">
+        Searched “{q.data.query}”. Every number in the script must come from this list; each fact was checked against its source.
+      </p>
+      {facts.length === 0 && <p className="text-slate-500">No verified facts found — the script was told not to state numbers.</p>}
+      <ol className="list-decimal space-y-1 pl-5">
+        {facts.map((f, i) => (
+          <li key={i}>
+            {f.fact}{" "}
+            <a href={f.url} target="_blank" rel="noreferrer" className="text-xs text-indigo-600 hover:underline">{f.site}</a>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+function Credits({ path }) {
+  const q = useApi(path ? `/file?path=${encodeURIComponent(path)}` : null, { enabled: !!path, refetchInterval: false });
+  if (!path || !q.data?.length) return null;
+  return (
+    <section className="card text-sm">
+      <div className="label mb-2">Stock footage used</div>
+      <ol className="space-y-1">
+        {q.data.map((c, i) => (
+          <li key={`${c.segment}-${c.id ?? i}`} className="flex gap-2">
+            <span className="w-5 text-slate-400">{c.segment}</span>
+            {c.source === "slide" ? (
+              <span className="text-slate-600">Slide · {c.kind}</span>
+            ) : (
+              <>
+                <a href={c.page} target="_blank" rel="noreferrer" className="truncate text-indigo-600 hover:underline" title={c.description}>{c.description || c.page}</a>
+                <span className="shrink-0 text-xs text-slate-400">{c.source} · {c.author}</span>
+              </>
+            )}
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }
 
@@ -86,7 +188,7 @@ function Media({ files, format }) {
       {files.thumbnail && <img src={fileUrl(files.thumbnail)} alt="thumbnail" className="w-full max-w-md rounded-lg border" />}
       {files.voice && (
         <div>
-          <div className="mb-1 text-sm font-medium">Cloned voice-over</div>
+          <div className="mb-1 text-sm font-medium">Voice-over</div>
           <audio src={fileUrl(files.voice)} controls className="w-full" />
         </div>
       )}
@@ -133,11 +235,18 @@ function Script({ segments, timing, script }) {
   );
 }
 
-function CommunityPost({ post }) {
+function postText(post) {
+  const poll = post.poll_options?.length ? `\n\nPoll: ${post.poll_question}\n${post.poll_options.map((o) => `• ${o}`).join("\n")}` : "";
+  return post.text + poll;
+}
+
+function CommunityPost({ v }) {
+  const post = v.script;
   if (!post) return <section className="card"><Empty>Post not written yet.</Empty></section>;
   return (
     <section className="card">
       <div className="label mb-2">Community post</div>
+      <PostOnYouTube v={v} post={post} />
       <p className="whitespace-pre-line">{post.text}</p>
       {post.poll_options?.length > 0 && (
         <div className="mt-4 rounded-lg border p-3">
@@ -146,6 +255,60 @@ function CommunityPost({ post }) {
         </div>
       )}
     </section>
+  );
+}
+
+function PostOnYouTube({ v, post }) {
+  const action = useAction();
+  const [url, setUrl] = useState("");
+  const [copied, setCopied] = useState(false);
+  const ready = ["awaiting_approval", "published"].includes(v.status);
+  if (v.youtube_url) {
+    return (
+      <p className="mb-4 flex items-center gap-2 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800">
+        <Link2 className="h-4 w-4" /> On YouTube:
+        <a href={v.youtube_url} target="_blank" rel="noreferrer" className="truncate font-medium underline">{v.youtube_url}</a>
+      </p>
+    );
+  }
+  if (!ready) return null;
+  const copyAndOpen = async () => {
+    try {
+      await navigator.clipboard.writeText(postText(post));
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+    if (v.posts_page) window.open(v.posts_page, "_blank", "noreferrer");
+  };
+  return (
+    <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm">
+      <p className="text-amber-900">
+        <b>Not on YouTube yet.</b> YouTube doesn't let apps create community posts, so this one is posted by you:
+        copy the text, paste it into <i>Create post</i> on your channel's Posts tab{post.poll_options?.length ? " (add the poll with the poll button)" : ""}, then paste the post's link here.
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <button className="btn-primary" onClick={copyAndOpen}>
+          <Copy className="h-4 w-4" /> {v.posts_page ? "Copy text & open YouTube" : "Copy text"}
+        </button>
+        {copied && <span className="text-emerald-700">copied ✓</span>}
+      </div>
+      <form
+        className="mt-3 flex flex-wrap gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          action.mutate(`/content/${v.id}/link?url=${encodeURIComponent(url)}`);
+        }}
+      >
+        <input
+          className="min-w-0 flex-1 rounded-md border px-3 py-1.5"
+          placeholder="https://www.youtube.com/post/…"
+          value={url}
+          onChange={(e) => setUrl(e.target.value)}
+        />
+        <button className="btn-ghost" disabled={!url.trim()}><Link2 className="h-4 w-4" /> Save link{v.status === "awaiting_approval" ? " & mark posted" : ""}</button>
+      </form>
+    </div>
   );
 }
 
@@ -238,7 +401,7 @@ function Files({ files, artifacts, pubs }) {
       {pubs?.length > 0 && (
         <div className="mt-3">
           <div className="text-xs font-semibold text-slate-500">Publications</div>
-          {pubs.map((p) => <div key={p.id}>{p.platform}: {p.status} {p.url && <a className="text-indigo-600" href={p.url}>{p.url}</a>}</div>)}
+          {pubs.map((p) => <div key={p.id}>{p.platform}: {p.status} {p.url && <a className="text-indigo-600" href={p.url} target="_blank" rel="noreferrer">{p.url}</a>}</div>)}
         </div>
       )}
     </section>

@@ -11,16 +11,21 @@
 </head>
 <body>
   <h1>Privacy Policy</h1>
-  <p><strong>AI Twin Studio</strong> · Last updated: 25 December 2026</p>
+  <p><strong>AI Twin Studio</strong> · Last updated: 27 December 2026</p>
 
-  <p>AI Twin Studio is a personal tool run on its owner's own computer to publish videos to the owner's
-     YouTube channel. It is not offered to other users.</p>
+  <p>AI Twin Studio is a personal tool run on its owner's own computer to publish videos to the owner's own
+     YouTube channels (10 channels, all owned by the same Google account). It is not offered to other users
+     and it does not collect data from anyone else.</p>
 
   <h2>What the app accesses</h2>
   <ul>
     <li><strong>YouTube upload access</strong> (<code>youtube.upload</code>) — to upload videos the owner has
-        approved to the owner's channel, and to set their titles, descriptions, tags and thumbnails.</li>
-    <li><strong>YouTube read access</strong> (<code>youtube.readonly</code>) — to confirm which channel is connected.</li>
+        approved to the owner's channels.</li>
+    <li><strong>YouTube read access</strong> (<code>youtube.readonly</code>) — to confirm which channel is connected
+        and to show the owner the view, like and comment counts of the owner's own videos.</li>
+    <li><strong>YouTube account management</strong> (<code>youtube.force-ssl</code>) — only to set titles,
+        descriptions, tags and thumbnails of the owner's own videos. The app never comments, likes, subscribes
+        or acts on anyone else's videos or channels.</li>
     <li><strong>Public YouTube data</strong> (titles, view counts, tags of publicly trending videos) through the
         YouTube Data API, used only to research trending topics.</li>
   </ul>
@@ -33,6 +38,17 @@
     <li>Content is sent only to YouTube (Google) when the owner approves an upload.</li>
   </ul>
 
+  <h2>How long data is kept (data retention and deletion)</h2>
+  <ul>
+    <li>Public data about other creators' videos (titles, view counts, tags) is used only for topic research
+        and is <strong>deleted automatically after at most 30 days</strong>, as the YouTube API Services
+        Developer Policies require. The app never downloads or stores other creators' video or audio.</li>
+    <li>Information about the owner's own videos (video IDs, titles, statistics) is kept so the owner can see
+        how the channels perform. A local copy of each final video is deleted 30 days after it is published.</li>
+    <li>Access tokens are kept in files that only the owner's computer account can read, until access is
+        revoked.</li>
+  </ul>
+
   <h2>Google and YouTube</h2>
   <p>This app uses YouTube API Services. By using it you agree to the
      <a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a>. Google's handling of data is described in the
@@ -43,8 +59,10 @@
 
   <h2>Revoking access and deleting data</h2>
   <p>Access can be revoked at any time at
-     <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>. Deleting the app's local
-     data folder removes all stored data and tokens.</p>
+     <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>. After access is revoked the app
+     can no longer reach YouTube. Deleting the app's local data folder removes all stored data and tokens
+     immediately. To ask for any data to be deleted, email the contact address below; it is deleted within
+     7 days.</p>
 
   <h2>Contact</h2>
   <p><a href="mailto:mysocialsiteincome@gmail.com">mysocialsiteincome@gmail.com</a></p>

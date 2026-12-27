@@ -1,6 +1,6 @@
 import pytest
 
-from src.planner.segmenter import MAX_WORDS, MERGE_MAX, MIN_WORDS, pack, sentences
+from src.planner.segmenter import MAX_WORDS, MERGE_MAX, MIN_WORDS, pack, sentences, speakable
 
 
 def words(n, w="word"):
@@ -51,3 +51,23 @@ def test_halving_prefers_sentence_boundary():
     )
     a, b = pack(text)
     assert a.endswith("studying?") and b.startswith("These")
+
+
+def test_speakable_strips_emoji_hashtags_and_markdown():
+    """Live bug: Kokoro read '💻🚀' as 'lap to proc it' and failed the voice QA."""
+    assert speakable("See your PC run faster! 💻🚀") == "See your PC run faster!"
+    assert speakable("Try **ChatGPT** today 👍🏽 #AItools #tech") == "Try ChatGPT today"
+    assert speakable("It's 5 tools — free, 100% legal.") == "It's 5 tools — free, 100% legal."
+
+
+def test_speakable_removes_list_markers_but_keeps_real_numbers():
+    """Live case: '1. Birdsong is a complex mix of sounds, tones, and patterns. 2.' failed the voice check."""
+    assert speakable("1. Birdsong is a complex mix of sounds, tones, and patterns. 2.") == (
+        "Birdsong is a complex mix of sounds, tones, and patterns."
+    )
+    assert speakable("Step one. 2) Open settings.") == "Step one. Open settings."
+    assert speakable("Try these 5 tools in version 2.") == "Try these 5 tools in version 2."
+    assert (
+        speakable("It costs 10 dollars. Then 3 more steps follow.")
+        == "It costs 10 dollars. Then 3 more steps follow."
+    )

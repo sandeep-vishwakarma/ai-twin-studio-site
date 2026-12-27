@@ -7,7 +7,7 @@ from src.llm import LLMError
 from src.planner.schema import CommunityPost
 from src.safety.policy import scan
 from tests.factories import make_plan, make_script
-from tests.fakes import FakeLLM, review
+from tests.fakes import FakeLLM, confirmation, review
 
 
 @pytest.mark.parametrize(
@@ -137,3 +137,50 @@ def test_community_post_is_checked(make_ctx, settings):
     ContentVerifyAgent(make_ctx()).run()
     v = status(settings, vid)
     assert v.status == VideoStatus.blocked and "gambling_money_games (hard) in post.text" in v.error
+
+
+def test_grounded_flag_withdrawn_on_recheck_is_a_warning(make_ctx, settings):
+    """Live case: 'Unlock the power of CCleaner…' flagged as illegal_activity because of 'unlock'."""
+    vid = scripted(settings)
+    quote = make_script().segments[0].narration.split(".")[0][:30]
+    llm = FakeLLM(
+        SafetyReview=[review(illegal_activity="fail", evidence=quote)],
+        Confirmation=[confirmation(False)],
+    )
+    ContentVerifyAgent(make_ctx(llm=llm)).run()
+    v = status(settings, vid)
+    assert v.status == VideoStatus.verified
+    assert "withdrawn on re-check" in v.artifacts["verify_warnings"][0]
+    assert "illegal_activity" in llm.calls[-1][1][0]["content"]
+
+
+def test_security_education_is_judged_not_auto_blocked():
+    text = {
+        "t": "Learn to spot phishing emails and why weak passwords get cracked so you can protect yourself."
+    }
+    edu = scan(text)
+    assert edu and all(f.severity == "soft" for f in edu)
+    assert any(f.severity == "hard" for f in scan(text, allow_security_education=False))
+    # attacks and piracy stay blocked either way
+    for bad in [
+        "how to hack into your ex's instagram",
+        "download the cracked version of Office",
+        "free carding tutorial",
+    ]:
+        assert any(f.severity == "hard" for f in scan({"t": bad})), bad
+
+
+def test_example_emails_allowed_real_looking_ones_blocked():
+    assert not [
+        f for f in scan({"t": "write to support@example.com or help@bank.test"}) if f.category == "privacy"
+    ]
+    assert [f for f in scan({"t": "write to support@fakebank.com"}) if f.category == "privacy"]
+
+
+def test_strip_in_tech_sense_is_fine():
+    assert not [
+        f
+        for f in scan({"t": "an LED strip glows behind the monitor; strip the cable"})
+        if f.category == "nudity_sexual"
+    ]
+    assert [f for f in scan({"t": "a stripper"}) if f.category == "nudity_sexual"]

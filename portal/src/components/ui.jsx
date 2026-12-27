@@ -31,6 +31,11 @@ export function Status({ value }) {
 
 const FORMAT_STYLE = { short: "text-fuchsia-700", long: "text-blue-700", community: "text-orange-700" };
 
+export function Lang({ value }) {
+  if (!value) return null;
+  return <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-600">{value === "hi" ? "हिंदी" : value}</span>;
+}
+
 export function Format({ value }) {
   return <span className={`text-xs font-semibold uppercase ${FORMAT_STYLE[value] || ""}`}>{value}</span>;
 }
@@ -66,3 +71,39 @@ export function Loading({ q, children }) {
   if (q.error) return <div className="card border-rose-200 text-sm text-rose-700">Can’t reach the portal API: {q.error.message}</div>;
   return children(q.data);
 }
+
+// Compact chart tooltip for recharts: a colour dot, the series name and its value, largest first,
+// zeros hidden, and a total when several series are stacked. Use as <Tooltip {...tooltipProps} />.
+export function ChartTooltip({ active, payload, label }) {
+  if (!active || !payload?.length) return null;
+  const rows = payload.filter((p) => Number(p.value) > 0).sort((a, b) => b.value - a.value);
+  if (!rows.length) return null;
+  const total = rows.reduce((n, p) => n + Number(p.value), 0);
+  return (
+    <div className="min-w-[10rem] max-w-[16rem] rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs shadow-lift">
+      {label != null && <div className="mb-1 font-semibold text-slate-800">{label}</div>}
+      <ul className="space-y-0.5">
+        {rows.map((p) => (
+          <li key={p.dataKey ?? p.name} className="flex items-center gap-2">
+            <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: p.color || p.payload?.fill || p.fill }} />
+            <span className="truncate text-slate-600">{p.name}</span>
+            <span className="ml-auto pl-3 font-semibold tabular-nums text-slate-800">{p.value}</span>
+          </li>
+        ))}
+      </ul>
+      {rows.length > 1 && (
+        <div className="mt-1 flex border-t border-slate-100 pt-1 font-semibold text-slate-800">
+          Total<span className="ml-auto tabular-nums">{total}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export const tooltipProps = {
+  content: <ChartTooltip />,
+  cursor: { fill: "rgba(99, 102, 241, 0.08)" },
+  wrapperStyle: { outline: "none", zIndex: 20 },
+  allowEscapeViewBox: { x: false, y: true },
+  isAnimationActive: false,
+};

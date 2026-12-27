@@ -43,3 +43,11 @@ def test_harmless_mentions_allowed():
     s = make_script()
     s.description = "Ask your doctor before changing anything; this is not medical advice is not given."
     assert not any("restricted persona" in p for p in check_script(s))
+
+
+def test_writer_checks_include_hard_safety_rules():
+    from src.planner.guardrails import check_text
+
+    problems = check_text("This trick is great for kids and families.")
+    assert any("kids" in p and "children" in p for p in problems)
+    assert not check_text("Learn to spot phishing emails before you click.")  # security education is fine

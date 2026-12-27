@@ -27,15 +27,17 @@ export default function ActivityPage() {
                 <ul className="divide-y divide-slate-100">
                   {items.map((r) => {
                     const secs = r.finished_at ? Math.round((asDate(r.finished_at) - asDate(r.started_at)) / 1000) : null;
+                    // no finish time and started over 2 h ago: the process was stopped, it isn't still running
+                    const stale = !r.finished_at && Date.now() - asDate(r.started_at) > 2 * 3600e3;
                     return (
                       <li key={r.id} className="flex gap-3 py-2.5 text-sm">
-                        {r.finished_at ? (r.ok ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" /> : <XCircle className="h-4 w-4 shrink-0 text-rose-500" />) : <span className="h-4 w-4 shrink-0 animate-pulse rounded-full bg-indigo-400" />}
+                        {r.finished_at ? (r.ok ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" /> : <XCircle className="h-4 w-4 shrink-0 text-rose-500" />) : stale ? <span className="h-4 w-4 shrink-0 rounded-full bg-slate-300" /> : <span className="h-4 w-4 shrink-0 animate-pulse rounded-full bg-indigo-400" />}
                         <div className="min-w-0 flex-1">
                           <div className="flex justify-between gap-2">
                             <span className="font-medium">{r.agent}</span>
                             <span className="text-xs text-slate-500"><Ago value={r.started_at} />{secs !== null && ` · ${secs}s`}</span>
                           </div>
-                          <div className="whitespace-pre-line text-slate-600">{r.summary || (r.finished_at ? "" : "running…")}</div>
+                          <div className="whitespace-pre-line text-slate-600">{r.summary || (r.finished_at ? "" : stale ? "interrupted (stopped before it finished)" : "running…")}</div>
                         </div>
                       </li>
                     );

@@ -74,7 +74,7 @@ def test_full_cycle_from_trend_to_youtube(make_ctx, settings, tmp_path):
     m.cycle()
     assert len(yt.uploads) == 1
     up = yt.uploads[0]
-    assert up["title"].endswith("#Shorts") and AI_DISCLOSURE in up["description"]
+    assert up["title"].endswith("#Shorts") and AI_DISCLOSURE not in up["description"]  # off by default
     with db.session(settings.db_path) as ses:
         assert ses.get(db.Video, short.id).status == VideoStatus.published
         assert ses.get(db.Video, community.id).status == VideoStatus.published
@@ -92,7 +92,7 @@ def test_agent_crash_is_contained(make_ctx, settings):
     report = m.cycle()
     assert any("identification: crashed: RuntimeError: quota exceeded" in r for r in report)
     assert any(r.startswith("✅ planning") for r in report)  # the rest of the cycle still ran
-    assert "quota exceeded" in m.ctx.overrides["notifier"].texts[-1][0]
+    assert any("quota exceeded" in t[0] for t in m.ctx.overrides["notifier"].texts)  # digest may come after
 
 
 def test_decisions_only_apply_to_waiting_items(make_ctx, settings):
@@ -134,3 +134,19 @@ def test_telegram_only_trusts_configured_chat():
     tg = Telegram("t", "42", httpx.Client(base_url="https://x/", transport=httpx.MockTransport(handler)))
     taps, offset = tg.taps(0)
     assert taps == [("a", "approve:1")] and offset == 7
+
+
+def test_telegram_upload_retries_after_broken_pipe(tmp_path):
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.WriteError("Broken pipe", request=req)
+        assert req.headers.get("connection") == "close"
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 7}})
+
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x" * 1000)
+    tg = Telegram("t", "42", httpx.Client(base_url="https://x/", transport=httpx.MockTransport(handler)))
+    assert tg.send_file("video", video, "caption") == 7 and calls["n"] == 2

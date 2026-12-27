@@ -2,12 +2,84 @@
 @tailwind components;
 @tailwind utilities;
 
-@layer components {
-  .card { @apply rounded-xl border border-slate-200 bg-white p-5 shadow-sm; }
-  .btn { @apply inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition disabled:opacity-50; }
-  .btn-primary { @apply btn bg-indigo-600 text-white hover:bg-indigo-700; }
-  .btn-ghost { @apply btn border border-slate-300 bg-white text-slate-700 hover:bg-slate-50; }
-  .btn-danger { @apply btn border border-rose-300 bg-white text-rose-700 hover:bg-rose-50; }
-  .label { @apply text-xs font-semibold uppercase tracking-wide text-slate-500; }
-  .input { @apply rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm focus:border-indigo-500 focus:outline-none; }
+/* ---------- base ---------- */
+@layer base {
+  html { -webkit-font-smoothing: antialiased; }
+  body { @apply bg-slate-50 text-slate-900; }
+  ::selection { @apply bg-indigo-200 text-indigo-950; }
+  *:focus-visible { @apply outline-none ring-2 ring-indigo-500/60 ring-offset-1; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { @apply rounded-full bg-slate-300; border: 3px solid transparent; background-clip: content-box; }
 }
+
+/* ---------- components ---------- */
+@layer components {
+  .card { @apply rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft transition-shadow; }
+  .card-hover { @apply hover:-translate-y-0.5 hover:shadow-lift transition duration-200; }
+  .btn { @apply inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-sm font-medium transition active:scale-[.98] disabled:pointer-events-none disabled:opacity-50; }
+  .btn-primary { @apply btn bg-indigo-600 text-white shadow-sm shadow-indigo-600/20 hover:bg-indigo-500; }
+  .btn-ghost { @apply btn border border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50; }
+  .btn-danger { @apply btn border border-rose-200 bg-white text-rose-700 hover:bg-rose-50; }
+  .btn-icon { @apply btn h-8 w-8 p-0 text-slate-500 hover:bg-slate-100 hover:text-slate-900; }
+  .label { @apply text-[11px] font-semibold uppercase tracking-wider text-slate-500; }
+  .input { @apply rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-sm shadow-sm transition placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none focus:ring-4 focus:ring-indigo-500/10; }
+  .chip { @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium; }
+  .kbd { @apply rounded-md border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600; }
+  .skeleton { @apply relative overflow-hidden rounded-lg bg-slate-200/70; }
+  .skeleton::after { content: ""; @apply absolute inset-0; transform: translateX(-100%);
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,.55), transparent); animation: shimmer 1.4s infinite; }
+}
+
+/* ---------- motion ---------- */
+@keyframes shimmer { to { transform: translateX(100%); } }
+@keyframes fade-up { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes pop { from { opacity: 0; transform: scale(.97); } to { opacity: 1; transform: none; } }
+@keyframes pulse-dot { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.animate-fade-up { animation: fade-up .35s cubic-bezier(.2,.7,.2,1) both; }
+.animate-pop { animation: pop .18s cubic-bezier(.2,.7,.2,1) both; }
+.animate-pulse-dot { animation: pulse-dot 1.6s ease-in-out infinite; }
+.stagger > * { animation: fade-up .4s cubic-bezier(.2,.7,.2,1) both; }
+.stagger > *:nth-child(2) { animation-delay: .03s } .stagger > *:nth-child(3) { animation-delay: .06s }
+.stagger > *:nth-child(4) { animation-delay: .09s } .stagger > *:nth-child(5) { animation-delay: .12s }
+.stagger > *:nth-child(6) { animation-delay: .15s } .stagger > *:nth-child(7) { animation-delay: .18s }
+.stagger > *:nth-child(8) { animation-delay: .21s } .stagger > *:nth-child(n+9) { animation-delay: .24s }
+@media (prefers-reduced-motion: reduce) { *, *::after { animation: none !important; transition: none !important; } }
+
+/* ---------- dark mode ----------
+   Pages are written with light utility classes; these remap the common ones so every page works in dark. */
+.dark body { background: #0b1020; color: #e2e8f0; }
+.dark .card { background: #121a2e; border-color: #1f2a44; box-shadow: none; }
+.dark .bg-white { background-color: #121a2e !important; }
+.dark .bg-slate-50 { background-color: #0f172a !important; }
+.dark .bg-slate-100 { background-color: #1b2540 !important; }
+.dark .bg-slate-200, .dark .bg-slate-200\/70 { background-color: #243050 !important; }
+.dark .border, .dark .border-slate-100, .dark .border-slate-200, .dark .border-slate-200\/80, .dark .border-slate-300, .dark .divide-y > * { border-color: #1f2a44 !important; }
+.dark .text-slate-900, .dark .text-slate-800 { color: #f1f5f9 !important; }
+.dark .text-slate-700, .dark .text-slate-600 { color: #cbd5e1 !important; }
+.dark .text-slate-500 { color: #94a3b8 !important; }
+.dark .text-slate-400 { color: #64748b !important; }
+.dark .input { background: #0f172a; border-color: #2a3757; color: #e2e8f0; }
+.dark .btn-ghost { background: #121a2e; border-color: #2a3757; color: #cbd5e1; }
+.dark .btn-ghost:hover, .dark .btn-icon:hover { background: #1b2540; color: #fff; }
+.dark .kbd { background: #1b2540; border-color: #2a3757; color: #cbd5e1; }
+.dark .hover\:bg-slate-50:hover { background-color: #18213a !important; }
+.dark .bg-amber-50 { background-color: #2a2210 !important; } .dark .text-amber-900, .dark .text-amber-800 { color: #fcd34d !important; }
+.dark .bg-emerald-50 { background-color: #0f2a22 !important; } .dark .text-emerald-800 { color: #6ee7b7 !important; }
+.dark .bg-rose-50 { background-color: #2a1219 !important; } .dark .text-rose-700 { color: #fda4af !important; }
+.dark .bg-indigo-50 { background-color: #1a1f45 !important; } .dark .text-indigo-900 { color: #c7d2fe !important; }
+.dark ::-webkit-scrollbar-thumb { background-color: #2a3757; }
+.dark .skeleton { background: #1b2540; }
+.dark .skeleton::after { background: linear-gradient(90deg, transparent, rgba(255,255,255,.06), transparent); }
+.dark .bg-white\/80, .dark .bg-white\/90 { background-color: rgba(11, 16, 32, .82) !important; }
+.dark .border-slate-200\/70 { border-color: #1f2a44 !important; }
+.dark .text-slate-100 { color: #1f2a44 !important; }  /* ring tracks */
+.dark .bg-sky-50 { background-color: #0c2233 !important; } .dark .bg-violet-50 { background-color: #1e1538 !important; }
+.dark .bg-orange-50 { background-color: #2a1a0e !important; } .dark .bg-fuchsia-50 { background-color: #2a1030 !important; }
+.dark .text-orange-900 { color: #fdba74 !important; }
+.dark .bg-slate-900 { background-color: #e2e8f0 !important; color: #0b1020 !important; }  /* selected pills invert */
+.dark .hover\:bg-slate-100:hover { background-color: #1b2540 !important; }
+.dark .rounded-full.bg-white { background-color: #121a2e !important; }
+
+/* grid / flex children may shrink below their content: nothing pushes the page wider than the screen */
+.card, .stagger > *, main > * { min-width: 0; }
+main { overflow-x: clip; }

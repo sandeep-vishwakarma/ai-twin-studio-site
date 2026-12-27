@@ -20,6 +20,10 @@ RESTRICTED_PERSONAS = [
     r"\bmedical advice\b(?! is not)",
     r"\b(guaranteed|risk[- ]free) (returns?|profits?|income)\b",
     r"\byou should (buy|sell|short) (this|these|the) (stock|share|coin|token)s?\b",
+    # Hindi / Hinglish
+    r"मैं\s*(एक\s*|आपका\s*|आपकी\s*)?(डॉक्टर|वकील|वित्तीय\s*सलाहकार|फ़ाइनेंशियल\s*एडवाइज़र|फाइनेंशियल\s*एडवाइजर)",
+    r"(ब्रेकिंग\s*न्यूज़|ब्रेकिंग\s*न्यूज)",
+    r"(गारंटीड\s*रिटर्न|पक्का\s*मुनाफ़ा|पक्का\s*मुनाफा|गारंटी\s*से\s*कमाई)",
 ]
 _PERSONA_RE = [re.compile(p, re.IGNORECASE) for p in RESTRICTED_PERSONAS]
 
@@ -29,7 +33,7 @@ def estimate_seconds(text: str) -> float:
 
 
 def check_text(text: str) -> list[str]:
-    return [
+    return policy_problems(text) + [
         f"restricted persona / claim: “{m.group(0)}” — the presenter is never a "
         "doctor, lawyer, financial advisor or news anchor"
         for rx in _PERSONA_RE
@@ -64,15 +68,20 @@ def check_community(text: str, poll_question: str, poll_options: list[str]) -> l
     return problems
 
 
-def check_segments(segs: list[Segment], min_segments: int = 4) -> list[str]:
+def check_segments(segs: list[Segment], min_segments: int = 4, twin: bool = True) -> list[str]:
+    """`twin`: presenter videos open on the face and alternate avatar / b_roll. Faceless videos are
+    all b_roll, but every segment is a different moving shot (never a static slideshow)."""
     problems: list[str] = []
     if len(segs) < min_segments:
-        problems.append(f"only {len(segs)} segments — need at least {min_segments} alternating segments")
-    if segs and segs[0].kind != "avatar":
-        problems.append("the first segment must be 'avatar' (open on the presenter's face)")
-    for i, (a, b) in enumerate(itertools.pairwise(segs), start=1):
-        if a.kind == b.kind:
-            problems.append(f"segments {i} and {i + 1} are both '{a.kind}' — they must alternate")
+        problems.append(f"only {len(segs)} segments — need at least {min_segments} segments")
+    if twin:
+        if segs and segs[0].kind != "avatar":
+            problems.append("the first segment must be 'avatar' (open on the presenter's face)")
+        for i, (a, b) in enumerate(itertools.pairwise(segs), start=1):
+            if a.kind == b.kind:
+                problems.append(f"segments {i} and {i + 1} are both '{a.kind}' — they must alternate")
+    elif any(s.kind != "b_roll" for s in segs):
+        problems.append("faceless videos have no presenter — every segment must be b_roll")
     for i, seg in enumerate(segs, start=1):
         secs = estimate_seconds(seg.narration)
         if not SEGMENT_MIN_S <= secs <= SEGMENT_MAX_S:
@@ -86,12 +95,24 @@ def check_segments(segs: list[Segment], min_segments: int = 4) -> list[str]:
     return problems
 
 
-def check_script(script: VideoScript, fmt: str = "short") -> list[str]:
+def check_script(script: VideoScript, fmt: str = "short", twin: bool = True) -> list[str]:
     """Returns human-readable violations; an empty list means the script may proceed."""
-    problems = check_segments(script.segments)
+    problems = check_segments(script.segments, twin=twin)
     lo, hi = RUNTIME_S[fmt]
     total = sum(estimate_seconds(s.narration) for s in script.segments)
     if not lo <= total <= hi:
         problems.append(f"total runtime ~{total:.0f}s — a {fmt} video must be {lo:.0f}–{hi:.0f}s")
     problems += check_text(f"{script.title} {script.description}")
     return problems
+
+
+def policy_problems(text: str) -> list[str]:
+    """Content Verify's hard rules, applied while writing so the writer rewords the line right away
+    instead of the whole video being blocked an hour later."""
+    from src.safety.policy import scan
+
+    return [
+        f"remove “{f.match}” ({f.category.replace('_', ' ')} is not allowed on this channel) — rephrase without it"
+        for f in scan({"text": text})
+        if f.severity == "hard"
+    ]

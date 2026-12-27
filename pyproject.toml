@@ -16,6 +16,7 @@ dependencies = [
     "google-auth-oauthlib>=1.2",
     "pillow>=11.0",
     "fastapi>=0.115",
+    "python-multipart>=0.0.20",  # logo uploads in the portal
     "uvicorn[standard]>=0.32",
     "tenacity>=9.0",
     "numpy>=2.0",
@@ -29,6 +30,14 @@ dependencies = [
 mlx = [
     "mlx-audio>=0.6",
     "mlx-whisper>=0.4.3",
+    "mlx-lm>=0.25.2",  # LoRA fine-tuning + serving of the fine-tuned writer model
+    # Kokoro text-to-phoneme (faceless voice). Not misaki[en]: that extra drags in
+    # spacy-curated-transformers, which breaks on current PyTorch and isn't used.
+    "misaki>=0.9",
+    "spacy>=3.8",
+    "num2words>=0.5",
+    "phonemizer-fork>=3.3",
+    "espeakng-loader>=0.2",
 ]
 
 [project.scripts]
@@ -40,6 +49,9 @@ dev = ["pytest>=8.3", "ruff>=0.8"]
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true  # spaCy English model wheel (Kokoro)
 
 [tool.hatch.build.targets.wheel]
 packages = ["src"]

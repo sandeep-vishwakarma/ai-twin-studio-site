@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App.jsx";
+import { GlobalChannelProvider } from "./components/shell.jsx";
 import "./index.css";
 
 // Everything auto-refreshes every 5 s so you can watch the agents work.
@@ -12,7 +13,9 @@ ReactDOM.createRoot(document.getElementById("root")).render(
   <React.StrictMode>
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
-        <App />
+        <GlobalChannelProvider>
+          <App />
+        </GlobalChannelProvider>
       </BrowserRouter>
     </QueryClientProvider>
   </React.StrictMode>,

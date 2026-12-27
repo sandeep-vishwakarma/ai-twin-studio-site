@@ -7,6 +7,7 @@ import wave
 import numpy as np
 import pytest
 
+from src.audio.align import Word
 from src.audio.voice import VoiceQAError, trim_silence, voice_script
 from tests.factories import make_script
 from tests.fakes import FakeASR, FakeTTS
@@ -83,3 +84,100 @@ def test_real_mlx_voice_clone(tmp_path):
         attempts=3,
     )
     assert res.duration_s > 15 and res.worst_wer <= 0.2
+
+
+def test_one_borderline_section_does_not_sink_a_long_video(tmp_path):
+    """Live case: 1 of 142 sections at 17% (limit 15%) failed a whole long video."""
+    from src.planner.schema import Segment, VideoScript
+
+    tts = FakeTTS()
+
+    class SlightlyOffASR(FakeASR):
+        def transcribe(self, audio):
+            text, words = super().transcribe(audio)
+            if "deliberately" in self.tts.last:  # this section always comes back slightly wrong
+                text = text.replace("deliberately", "deliberate ly")
+            return text, words
+
+    segs = [
+        Segment(
+            kind="b_roll",
+            narration=f"Section {i} " + "word " * 12 + ("deliberately." if i == 3 else "done."),
+            visual_prompt="x",
+            motion_prompt="y",
+            stock_query="z",
+        )
+        for i in range(1, 25)
+    ]
+    script = VideoScript(title="t", description="d", hashtags=[], segments=segs)
+    res = voice_script(script, None, tmp_path, tts, SlightlyOffASR(tts), max_wer=0.1, attempts=2)
+    assert 0.1 < res.worst_wer < 0.2  # accepted as borderline (under the 2× hard limit), not failed
+
+
+def test_voicing_resumes_from_checked_sections(tmp_path):
+    tts = FakeTTS()
+    asr = FakeASR(tts)
+    script = make_script()
+    voice_script(script, None, tmp_path, tts, asr)
+    first_calls = asr.calls
+    voice_script(script, None, tmp_path, tts, asr)  # second run: every section reused
+    assert asr.calls == first_calls
+
+
+def test_dash_joined_words_match_whisper():
+    from src.audio.align import wer
+
+    assert (
+        wer(
+            "It's not just about pets—wildlife monitoring benefits too.",
+            "It's not just about pets, wildlife monitoring benefits too.",
+        )
+        == 0
+    )
+
+
+class SquashedNameASR(FakeASR):
+    """The voice garbles a squashed name ('HaveIBeenPwned' → mumble), so that line fails QA as written."""
+
+    def transcribe(self, audio):
+        self.calls += 1
+        words = " ".join(self.tts.last.split()).replace("HaveIBeenPwned", "hav ibe enp wned").split()
+        return " ".join(words), [Word(w, i * 0.38, i * 0.38 + 0.3) for i, w in enumerate(words)]
+
+
+def test_failing_line_is_reworded_and_voiced(tmp_path):
+    from src.agents.post_maker import spoken_form
+
+    tts = FakeTTS()
+    script = make_script()
+    script.segments[1].narration = "Check your passwords with HaveIBeenPwned."
+    asked = []
+
+    def rephrase(text, attempt):
+        asked.append(attempt)
+        return spoken_form(text)
+
+    res = voice_script(script, None, tmp_path, tts, SquashedNameASR(tts), attempts=2, rephrase=rephrase)
+    assert asked == [0]
+    assert res.rewritten == {1: "Check your passwords with Have I Been Pwned."}
+    tl = json.loads(res.timeline.read_text())
+    assert tl["segments"][1]["narration"] == res.rewritten[1] and tl["segments"][1]["wer"] == 0
+
+
+def test_gives_up_when_rewrites_dont_help(tmp_path):
+    tts = FakeTTS()
+    asr = FakeASR(tts, garble_first=99)
+    with pytest.raises(VoiceQAError):
+        voice_script(make_script(), None, tmp_path, tts, asr, attempts=1, rephrase=lambda t, r: f"{t} v{r}")
+
+
+def test_switching_voice_revoices_cached_sections(tmp_path):
+    tts = FakeTTS()
+    asr = FakeASR(tts)
+    script = make_script()
+    voice_script(script, None, tmp_path, tts, asr)
+    first = asr.calls
+    voice_script(script, None, tmp_path, tts, asr)
+    assert asr.calls == first  # same voice: every section reused
+    voice_script(script, tmp_path / "my_voice.wav", tmp_path, tts, asr)
+    assert asr.calls == 2 * first  # different voice: everything voiced again

@@ -58,7 +58,8 @@ def test_agent_builds_library_from_trends(make_ctx, settings):
 
     assert result.produced == 2
     assert "3 trending videos (2 shorts)" in result.summary
-    _, messages = llm.calls[0]
+    assert llm.calls[0][0] == "Routes"  # the shared chart trend is routed to one channel first
+    messages = next(m for name, m in llm.calls if name == "TopicCandidates")
     assert "Old covered topic" in messages[0]["content"]
     assert messages[0]["content"].index("Chart hit") < messages[0]["content"].index("Another short")
     with db.session(settings.db_path) as ses:
@@ -69,3 +70,45 @@ def test_agent_builds_library_from_trends(make_ctx, settings):
 
     # second run: trends refreshed, nothing new to analyse → no LLM call
     IdentificationAgent(make_ctx(youtube_reader=reader, llm=FakeLLM())).run()
+
+
+def test_spam_and_unsafe_trends_are_not_analysed(settings):
+    from src.agents.identification import pick_for_analysis
+
+    def item(title, source="search:main-en:AI tools", score=5.0):
+        return db.TrendItem(
+            yt_id=title,
+            title=title,
+            published_at=datetime(2026, 1, 1, tzinfo=UTC),
+            source=source,
+            score=score,
+        )
+
+    items = [
+        item("🎁Random lucky winner s9 ultra camera"),
+        item("FREE iPhone giveaway"),
+        item("Kids react to ChatGPT"),
+        item("3 ChatGPT prompts that save hours", score=4),
+        item("Gadget unboxing", source="chart:US:28", score=9),  # routed to main-en below
+    ]
+    from src import channels
+
+    items[-1].channel = "main-en"  # the router sent this chart trend to main-en
+    picked = [it.title for it in pick_for_analysis(items, channels.get(settings, "main-en"), n=5)]
+    assert picked == ["Gadget unboxing", "3 ChatGPT prompts that save hours"]
+
+
+def test_search_plan_is_lean_and_budget_reserves_uploads(make_ctx, settings):
+    plan = IdentificationAgent.search_plan(
+        [(q, "en", f"search:main-en:{q}") for q in "abcde"]
+        + [(q, "hi", f"search:aiguru-hi:{q}") for q in "wxyz"]
+    )
+    assert len(plan) == 9 + 4  # every query short, first two per channel also medium
+    agent = IdentificationAgent(make_ctx())
+    assert agent.scan_budget_ok()[0]
+    with db.session(settings.db_path) as ses:
+        db.quota_spend(ses, 7000)
+    ok, left, reserve = agent.scan_budget_ok()
+    assert not ok and left == 3000 and reserve >= 3 * 1650
+    result = agent.run()
+    assert "scan postponed" in result.summary

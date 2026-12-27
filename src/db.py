@@ -9,7 +9,7 @@ Flow of records between agents:
   Manager         → Video awaiting_approval → approved | rejected (your phone)
   Uploader        → Video published + Publication rows
 Every agent run is logged in AgentRun. New tables come from SQLModel metadata;
-column changes to existing tables are appended to MIGRATIONS.
+columns added to existing tables are listed in ADDED_COLUMNS.
 """
 
 import re
@@ -23,6 +23,7 @@ from typing import Any
 
 from sqlalchemy import JSON, Column, UniqueConstraint, event
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import Field, Session, SQLModel, col, create_engine, func, select, text
 
 
@@ -48,6 +49,12 @@ class TopicStatus(StrEnum):
 
 def utcnow() -> datetime:
     return datetime.now(UTC).replace(microsecond=0)
+
+
+def parse_iso(value: str) -> datetime:
+    """ISO time from KV/artifacts; naive values are UTC."""
+    dt = datetime.fromisoformat(value)
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
 class TwinAsset(SQLModel, table=True):
@@ -85,6 +92,135 @@ class TrendItem(SQLModel, table=True):
     first_seen_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
     analysed_at: datetime | None = None  # when it was last fed to topic extraction
+    channel: str = Field(default="", index=True)  # the one channel a shared chart trend was routed to
+
+
+class Signal(SQLModel, table=True):
+    """A trend outside YouTube: a Google Trends India search spike or a news/official RSS item."""
+
+    __tablename__ = "signals"
+    id: int | None = Field(default=None, primary_key=True)
+    key: str = Field(unique=True)  # url or source+title, for de-duplication
+    source: str = Field(index=True)  # "gtrends:IN" | "rss:<feed url>"
+    title: str
+    summary: str = ""
+    url: str = ""
+    traffic: int = 0  # Google Trends' approximate searches
+    published_at: datetime | None = None
+    channel: str = Field(default="", index=True)  # routed to ("" = not yet, "none" = fits no channel)
+    fit: float = 0
+    first_seen_at: datetime = Field(default_factory=utcnow)
+    analysed_at: datetime | None = None
+
+
+class TrendingReel(SQLModel, table=True):
+    """A Short breaking out in one of our channels' niches (metadata only, never the media)."""
+
+    __tablename__ = "trending_reels"
+    id: int | None = Field(default=None, primary_key=True)
+    yt_id: str = Field(unique=True)
+    channel: str = Field(index=True)  # OUR channel it was found for — each reel feeds one channel only
+    source_channel_id: str = ""
+    source_channel: str = ""  # its creator's channel name
+    title: str
+    description: str = ""
+    published_at: datetime
+    duration_s: int = 0
+    views: int = 0
+    likes: int = 0
+    comments: int = 0
+    subscribers: int = 0
+    prev_views: int = 0
+    prev_at: datetime | None = None
+    views_per_hour: float = 0
+    outlier: float = 0  # views ÷ the creator's subscribers: a small channel's video beating its size
+    acceleration: float = 1  # views/hour now ÷ views/hour at the previous check
+    score: float = Field(default=0, index=True)
+    hook_style: str = ""
+    format: str = ""
+    angle: str = ""
+    status: str = Field(default="new", index=True)  # new | used | ignored
+    found_via: str = ""  # benchmark:<channel> | search:<keyword> | chart
+    first_seen_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class Channel(SQLModel, table=True):
+    """One YouTube channel of the network: its niche, language, voice, volume and priority.
+    Logic lives in src/channels.py; seeded on first run from the old per-language settings."""
+
+    __tablename__ = "channels"
+    slug: str = Field(primary_key=True)  # e.g. "aiguru-hi"
+    name: str  # shown on videos and in the portal
+    handle: str = ""  # @handle, for the end card
+    language: str = "hi"  # every new channel is Hindi unless you change it
+    enabled: bool = True
+    priority_rank: int = Field(default=100, index=True)  # 1 = made first
+    niche: str = ""
+    description: str = ""  # the channel's own description: its promise to viewers (fed to the writers)
+    logo_path: str = ""  # data/channels/<slug>/logo.png — shown in the portal and next to the name on videos
+    banner_path: str = ""  # data/channels/<slug>/banner.jpg — the channel art (2560×1440)
+    content_type: str = "explainer"  # explainer (trends → how-to videos) | story (serial cartoon chapters)
+    art_style: str = ""  # story channels: one illustration style for every image
+    made_for_kids: bool = False  # YouTube's COPPA declaration; True only for content aimed at children
+    youtube_category: str = ""  # "" = Settings' default (28 Science & Tech); stories use 1 (Film & Animation)
+    audience: str = ""
+    writing_style_extra: str = ""  # added to the language's writing style
+    shorts_per_day: int = 1
+    min_shorts_per_day: int = 1  # guaranteed before higher-ranked channels get extra
+    long_per_week: int = 0
+    community_per_week: int = 0
+    trend_queries: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    # trend routing & trending reels (src/agents/router.py, src/agents/reels.py)
+    topic_include: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    topic_exclude: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    rss_feeds: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    reel_keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    benchmark_channels: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    reel_scan_every_hours: float = 0  # 0 = from your priority rank (top channels more often)
+    voice_mode: str = "own"  # own = your cloned voice | ai = preset voice (YouTube AI label)
+    ai_voice: str = ""  # Kokoro voice id when voice_mode = ai
+    voice_ref: str = ""  # your reference clip for this channel ("" = your main one for the language)
+    voice_exaggeration: float = 0.35  # delivery energy (0 flat … 1 very expressive)
+    voice_speed: float = 1.0
+    presenter_name: str = ""
+    intro: str = ""  # spoken after the hook; {name} = presenter, {channel} = channel name
+    cta: str = ""  # end-card text ("" = the language default)
+    accent_color: str = "#FFD400"
+    show_name_bug: bool = True  # channel name in the corner of every video
+    presenter_enabled: bool = False  # your cut-out photo as the presenter (data/twin/presenter/cutouts)
+    token_file: str = ""  # secrets/… OAuth token for this channel
+    publish_mode: str = (
+        "veto_window"  # manual | veto_window (auto after veto_minutes unless you reject) | auto
+    )
+    veto_minutes: int = 60
+    min_upload_gap_hours: float = 3  # auto-published uploads per channel are spaced at least this far apart
+    boost_until: str = ""  # ISO time; until then the scheduler treats this channel as rank 0
+    paused_reason: str = ""
+    risk_tier: str = "low"  # low | medium | high
+    desk: str = ""  # specialist desk (src/desks): "" = the default for this channel
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class StorySeries(SQLModel, table=True):
+    """A serial for a story channel: recurring characters (with fixed looks, so every image matches),
+    one art style, and a running summary so each new chapter continues the last one."""
+
+    __tablename__ = "story_series"
+    id: int | None = Field(default=None, primary_key=True)
+    channel: str = Field(index=True)
+    title: str
+    premise: str
+    characters: list[dict] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )  # name/role/look
+    art_style: str = ""
+    planned_chapters: int = 30
+    chapters_done: int = 0
+    story_so_far: str = ""  # one line per chapter
+    last_cliffhanger: str = ""
+    status: str = Field(default="active", index=True)  # active | finished
+    created_at: datetime = Field(default_factory=utcnow)
 
 
 class Topic(SQLModel, table=True):
@@ -97,6 +233,8 @@ class Topic(SQLModel, table=True):
     angle: str = ""
     why_trending: str = ""
     format: str = "short"  # short | long | community
+    language: str = Field(default="en", index=True)
+    channel: str = Field(default="", index=True)  # Channel.slug
     score: float = Field(default=0, index=True)
     status: TopicStatus = Field(default=TopicStatus.idea, index=True)
     sources: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))  # yt ids
@@ -111,11 +249,14 @@ class Video(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     topic_id: int | None = Field(default=None, foreign_key="topics.id")
     format: str = "short"  # short | long | community
+    language: str = Field(default="en", index=True)
+    channel: str = Field(default="", index=True)  # Channel.slug
     status: VideoStatus = Field(default=VideoStatus.planned, index=True)
     plan: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON))
     script: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON))
     artifacts: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
     error: str | None = None
+    reject_reason: str | None = None  # why you rejected it — feeds the learning loop
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
@@ -143,6 +284,10 @@ class Publication(SQLModel, table=True):
     status: str = "pending"  # pending | published | failed
     error: str | None = None
     published_at: datetime | None = None
+    views: int | None = None  # refreshed by the analytics agent
+    likes: int | None = None
+    comments: int | None = None
+    stats_at: datetime | None = None
 
 
 class AgentRun(SQLModel, table=True):
@@ -181,8 +326,44 @@ def log_event(s: Session, video_id: int, status: str, note: str = "") -> None:
     s.add(VideoEvent(video_id=video_id, status=status, actor=current_actor.get(), note=note[:2000]))
 
 
-# Column additions to existing tables, applied once each (tracked in PRAGMA user_version).
-MIGRATIONS: list[str] = []
+# Columns added after a table first shipped: (table, column, SQL type + default). Applied once each,
+# only when missing — new databases already get them from the SQLModel definitions above.
+ADDED_COLUMNS: list[tuple[str, str, str]] = [
+    ("channels", "desk", "VARCHAR NOT NULL DEFAULT ''"),
+    ("channels", "presenter_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("topics", "language", "VARCHAR NOT NULL DEFAULT 'en'"),
+    ("videos", "language", "VARCHAR NOT NULL DEFAULT 'en'"),
+    ("videos", "reject_reason", "VARCHAR"),
+    ("publications", "views", "INTEGER"),
+    ("publications", "likes", "INTEGER"),
+    ("publications", "comments", "INTEGER"),
+    ("publications", "stats_at", "DATETIME"),
+    ("topics", "channel", "VARCHAR NOT NULL DEFAULT ''"),
+    ("videos", "channel", "VARCHAR NOT NULL DEFAULT ''"),
+    ("channels", "min_upload_gap_hours", "FLOAT NOT NULL DEFAULT 3"),
+    ("channels", "boost_until", "VARCHAR NOT NULL DEFAULT ''"),
+    ("channels", "topic_include", "JSON NOT NULL DEFAULT '[]'"),
+    ("channels", "topic_exclude", "JSON NOT NULL DEFAULT '[]'"),
+    ("channels", "rss_feeds", "JSON NOT NULL DEFAULT '[]'"),
+    ("channels", "reel_keywords", "JSON NOT NULL DEFAULT '[]'"),
+    ("channels", "benchmark_channels", "JSON NOT NULL DEFAULT '[]'"),
+    ("channels", "reel_scan_every_hours", "FLOAT NOT NULL DEFAULT 0"),
+    ("trend_items", "channel", "VARCHAR NOT NULL DEFAULT ''"),
+    ("channels", "description", "VARCHAR NOT NULL DEFAULT ''"),
+    ("channels", "logo_path", "VARCHAR NOT NULL DEFAULT ''"),
+    ("channels", "banner_path", "VARCHAR NOT NULL DEFAULT ''"),
+    ("channels", "content_type", "VARCHAR NOT NULL DEFAULT 'explainer'"),
+    ("channels", "art_style", "VARCHAR NOT NULL DEFAULT ''"),
+    ("channels", "made_for_kids", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("channels", "youtube_category", "VARCHAR NOT NULL DEFAULT ''"),
+]
+
+# Before channels, the language code was the channel: en → the English channel, hi → AIguruHindi.
+LEGACY_CHANNEL_SQL = "CASE language WHEN 'hi' THEN 'aiguru-hi' ELSE 'main-en' END"
+
+
+def legacy_channel(language: str) -> str:
+    return "aiguru-hi" if language == "hi" else "main-en"
 
 
 @event.listens_for(Engine, "connect")
@@ -207,12 +388,23 @@ def engine_for(db_path: Path) -> Engine:
 
 
 def migrate(eng: Engine) -> int:
+    added = 0
     with eng.begin() as conn:
-        version = conn.exec_driver_sql("PRAGMA user_version").scalar() or 0
-        for i, sql in enumerate(MIGRATIONS[version:], start=version + 1):
-            conn.exec_driver_sql(sql)
-            conn.exec_driver_sql(f"PRAGMA user_version = {i}")
-    return len(MIGRATIONS)
+        for table, column, ddl in ADDED_COLUMNS:
+            existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+            if column not in existing:
+                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                added += 1
+        # rows from before channels existed belong to the channel their language used to mean
+        for table in ("topics", "videos"):
+            conn.exec_driver_sql(f"UPDATE {table} SET channel = {LEGACY_CHANNEL_SQL} WHERE channel = ''")
+        # topic de-duplication is per channel: "title" / "hi:title" → "<channel>:title"
+        conn.exec_driver_sql(
+            "UPDATE topics SET fingerprint = channel || ':' || "
+            "CASE WHEN fingerprint LIKE 'hi:%' THEN substr(fingerprint, 4) ELSE fingerprint END "
+            "WHERE fingerprint NOT LIKE channel || ':%'"
+        )
+    return added
 
 
 @contextmanager
@@ -262,8 +454,9 @@ def topic_fingerprint(title: str) -> str:
 
 
 def add_topic(s: Session, title: str, niche: str, **fields: Any) -> Topic | None:
-    """Returns the new topic, or None if an equivalent topic already exists."""
-    fp = topic_fingerprint(title)
+    """Returns the new topic, or None if an equivalent topic already exists on the same channel."""
+    fields.setdefault("channel", legacy_channel(fields.get("language", "en")))
+    fp = f"{fields['channel']}:{topic_fingerprint(title)}"
     if s.exec(select(Topic).where(Topic.fingerprint == fp)).first():
         return None
     topic = Topic(title=title, niche=niche, fingerprint=fp, **fields)
@@ -272,14 +465,17 @@ def add_topic(s: Session, title: str, niche: str, **fields: Any) -> Topic | None
     return topic
 
 
-def recent_topic_titles(s: Session, limit: int = 200) -> list[str]:
-    return list(s.exec(select(Topic.title).order_by(col(Topic.id).desc()).limit(limit)))
+def recent_topic_titles(s: Session, limit: int = 200, channel: str | None = None) -> list[str]:
+    q = select(Topic.title).order_by(col(Topic.id).desc()).limit(limit)
+    if channel:
+        q = q.where(Topic.channel == channel)
+    return list(s.exec(q))
 
 
-def best_ideas(s: Session, fmt: str, limit: int) -> list[Topic]:
+def best_ideas(s: Session, fmt: str, limit: int, channel: str) -> list[Topic]:
     q = (
         select(Topic)
-        .where(Topic.status == TopicStatus.idea, Topic.format == fmt)
+        .where(Topic.status == TopicStatus.idea, Topic.format == fmt, Topic.channel == channel)
         .order_by(col(Topic.score).desc())
         .limit(limit)
     )
@@ -289,12 +485,36 @@ def best_ideas(s: Session, fmt: str, limit: int) -> list[Topic]:
 # --- videos ---------------------------------------------------------------------
 
 
-def create_video(s: Session, topic_id: int | None, fmt: str = "short", plan: dict | None = None) -> Video:
-    video = Video(topic_id=topic_id, format=fmt, plan=plan)
+def create_video(
+    s: Session,
+    topic_id: int | None,
+    fmt: str = "short",
+    plan: dict | None = None,
+    language: str = "en",
+    channel: str = "",
+) -> Video:
+    channel = channel or legacy_channel(language)
+    video = Video(topic_id=topic_id, format=fmt, plan=plan, language=language, channel=channel)
     s.add(video)
     s.flush()
     log_event(s, video.id, VideoStatus.planned, "content plan written")
     return video
+
+
+class StatusLocked(RuntimeError):
+    """An agent tried to move a video that is already published, or that you rejected / skipped."""
+
+
+FINAL = {VideoStatus.published, VideoStatus.rejected}
+
+
+def may_change(current: VideoStatus, actor: str) -> bool:
+    """Published is final for everyone. Rejected / skipped is final for agents; you can still Retry it."""
+    if current == VideoStatus.published:
+        return False
+    if current == VideoStatus.rejected:
+        return actor.startswith("you")
+    return True
 
 
 def set_video_status(
@@ -311,11 +531,17 @@ def set_video_status(
     video = s.get(Video, video_id)
     if video is None:
         raise KeyError(f"video {video_id} not found")
+    if status != video.status and not may_change(video.status, current_actor.get()):
+        # e.g. a long render finishing after you skipped the video, or a re-render of something already
+        # on YouTube: the agent's late result is dropped instead of bringing the video back
+        raise StatusLocked(f"#{video_id} is {video.status.value}; only you can change that (Retry)")
     video.status = status
     video.error = error
     video.artifacts = {**video.artifacts, **(artifacts or {})}  # reassign so the JSON column is marked dirty
     if script is not None:
         video.script = script
+        # A dict edited in place and passed back is the same object, so SQLAlchemy wouldn't see a change.
+        flag_modified(video, "script")
     video.updated_at = utcnow()
     s.add(video)
     log_event(s, video_id, status, note or error or "")
@@ -330,10 +556,11 @@ def videos_with_status(s: Session, status: VideoStatus, fmt: str | None = None) 
     return list(s.exec(q))
 
 
-def count_videos_since(s: Session, fmt: str, since: datetime) -> int:
-    """Items of a format created since `since`, excluding failed/rejected ones."""
+def count_videos_since(s: Session, fmt: str, since: datetime, channel: str) -> int:
+    """Items of a format on one channel created since `since`, excluding failed/rejected ones."""
     q = select(func.count()).where(
         Video.format == fmt,
+        Video.channel == channel,
         Video.created_at >= since,
         col(Video.status).not_in([VideoStatus.failed, VideoStatus.rejected]),
     )
@@ -361,3 +588,23 @@ def kv_get(s: Session, key: str, default: str = "") -> str:
 def kv_set(s: Session, key: str, value: str) -> None:
     s.merge(KV(key=key, value=value))
     s.flush()
+
+
+# --- YouTube API quota (10,000 units/day, resets at midnight Pacific time) ----------
+
+YOUTUBE_DAILY_UNITS = 10_000
+COST = {"search": 100, "list": 1, "upload": 1600, "thumbnail": 50}
+
+
+def _quota_day() -> str:
+    from zoneinfo import ZoneInfo
+
+    return datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
+
+
+def quota_used(s: Session) -> int:
+    return int(kv_get(s, f"yt_quota:{_quota_day()}", "0"))
+
+
+def quota_spend(s: Session, units: int) -> None:
+    kv_set(s, f"yt_quota:{_quota_day()}", str(quota_used(s) + units))
