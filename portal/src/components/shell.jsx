@@ -128,7 +128,7 @@ export function Topbar({ onPalette, theme, toggleTheme }) {
       </label>
       <button onClick={onPalette} className="btn-ghost hidden py-1 text-slate-500 sm:inline-flex lg:hidden"><Search className="h-4 w-4" /> Search</button>
       <div className="ml-auto flex shrink-0 items-center gap-3 md:gap-5">
-        {q && <Meter label={`YouTube quota · ${q.uploads_left} uploads left`} value={q.used} max={q.limit} tone={q.used / q.limit > 0.85 ? "bg-rose-500" : "bg-indigo-500"} hint={`${q.used.toLocaleString()} / ${q.limit.toLocaleString()} API units today`} />}
+        {q && <Meter label={`YouTube uploads · ${q.uploads_left} left today`} value={q.uploads_used} max={q.uploads_limit} tone={q.uploads_used / q.uploads_limit > 0.85 ? "bg-rose-500" : "bg-indigo-500"} hint={`${q.uploads_used} / ${q.uploads_limit} uploads · ${q.used.toLocaleString()} / ${q.limit.toLocaleString()} other API units today`} />}
         {cap && <Meter label={`Mac · ${(cap.used_h + cap.planned_h).toFixed(1)} / ${cap.hours} h`} value={cap.used_h + cap.planned_h} max={cap.hours} tone="bg-emerald-500" hint="Production hours used / planned today" />}
         <NavLink to="/control" className={`chip ${on ? "bg-emerald-100 text-emerald-800" : "bg-slate-200 text-slate-700"}`}>
           <span className={`h-1.5 w-1.5 rounded-full ${on ? "bg-emerald-500 animate-pulse-dot" : "bg-slate-500"}`} /> <span className="hidden sm:inline">{on ? "Autopilot on" : "Autopilot off"}</span>

@@ -3,7 +3,7 @@ original topics for that channel.
 
 Per channel, in your priority order (top channels are scanned more often):
   1. collect   — new uploads of the channel's benchmark creators (1 API unit each), a niche keyword
-                 search when quota allows (100 units; top-ranked channels get more), and chart Shorts
+                 search when the search bucket allows (top-ranked channels get more), and chart Shorts
                  the router sent to this channel (free)
   2. keep      — real Shorts (≤ 3 min) from the last 7 days, in the channel's language, not spam
   3. score     — views/hour × outlier (views ÷ the creator's subscribers: a small channel's video
@@ -32,6 +32,7 @@ from src.safety.policy import scan
 
 MAX_AGE_DAYS = 7
 SHORT_MAX_S = 180
+REELS_SEARCH_RESERVE = 40  # searches left in today's search.list bucket that stay for the trend scans
 ANALYSE_PER_SCAN = 8
 MIN_FIT = 6
 HOT_OUTLIER = 20  # tell you on Telegram when a top channel's niche has a reel this far above its size
@@ -187,7 +188,8 @@ class ReelsAgent(Agent):
             region = channels.language(ch).trend_region
             for vid in reader.search_recent(kw, since, "short", 25, language=ch.language, region=region):
                 out.setdefault(vid, f"search:{kw}")
-            units += db.COST["search"]
+            with db.session(self.s.db_path) as ses:  # search.list has its own daily bucket
+                db.quota_spend(ses, db.COST["search"], "search")
         with db.session(self.s.db_path) as ses:  # chart Shorts the router sent here: no extra cost
             for it in ses.exec(
                 select(db.TrendItem).where(db.TrendItem.channel == ch.slug, db.TrendItem.is_short)
@@ -196,11 +198,11 @@ class ReelsAgent(Agent):
         return out, units
 
     def _search_budget_ok(self, per_day: int) -> bool:
-        """Keyword searches only while plenty of quota is left for today's uploads."""
+        """Keyword searches only while the search bucket keeps room for the trend scans."""
         with db.session(self.s.db_path) as ses:
-            left = self.s.youtube_daily_units - db.quota_used(ses)
+            left = db.quota_left(ses, self.s, "search")
             searched = int(db.kv_get(ses, f"reels_searches:{db.utcnow().date()}", "0") or 0)
-            if left < 3500 or searched >= per_day * max(1, len(channels.active(self.s))):
+            if left < REELS_SEARCH_RESERVE or searched >= per_day * max(1, len(channels.active(self.s))):
                 return False
             db.kv_set(ses, f"reels_searches:{db.utcnow().date()}", str(searched + 1))
         return True

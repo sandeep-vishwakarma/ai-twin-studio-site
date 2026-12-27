@@ -73,11 +73,10 @@ def ordered(s: Settings) -> list[Channel]:
 
 def build(s: Settings) -> Schedule:
     now = db.utcnow()
-    per_upload = db.COST["upload"] + db.COST["thumbnail"]
     sched = Schedule(
         capacity_min=s.daily_compute_hours * 60,
         cost_min=item_cost_minutes(s),
-        upload_slots=max(0, (s.youtube_daily_units - s.youtube_scan_reserve_units) // per_upload),
+        upload_slots=max(0, s.youtube_daily_uploads),
     )
     chans = ordered(s)
     made: dict[tuple[str, str], int] = {}

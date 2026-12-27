@@ -56,7 +56,7 @@ AGENTS: dict[str, type[Agent]] = {
 
 
 def _flag(s, v: db.Video) -> str:
-    """Which channel an item is for, e.g. '📺 AIguruHindi'."""
+    """Which channel an item is for, e.g. '📺 Daily News World'."""
     try:
         return f"📺 {channels.of_video(s, v).name}"
     except KeyError:
@@ -476,6 +476,7 @@ class Manager:
             pubs = ses.exec(db.select(db.Publication).where(db.Publication.published_at >= since)).all()
             counts = db.status_counts(ses)
             quota = db.quota_used(ses)
+            uploads = db.quota_used(ses, "upload")
             db.kv_set(ses, "last_digest", now.date().isoformat())
         lines = [f"🌙 Daily digest — {now:%d %b}"]
         lines.append(
@@ -487,7 +488,10 @@ class Manager:
         lines.append(f"🏭 In production: {in_progress}")
         if problems := counts.get("failed", 0) + counts.get("blocked", 0):
             lines.append(f"⚠️ Failed or blocked: {problems} — see the portal to retry or review")
-        lines.append(f"📊 YouTube API used today: {quota:,} / {self.s.youtube_daily_units:,} units")
+        lines.append(
+            f"📊 YouTube API used today: {uploads} / {self.s.youtube_daily_uploads} uploads, "
+            f"{quota:,} / {self.s.youtube_daily_units:,} units"
+        )
         lines.append("Portal: http://127.0.0.1:8100")
         phone.send_text("\n".join(lines))
         return True

@@ -141,7 +141,8 @@ class IdentificationAgent(Agent):
             raw[item["id"]] = (item, searched[item["id"]])
         charts = len(self.s.trend_regions) * len(self.s.trend_categories)
         with db.session(self.s.db_path) as ses:
-            db.quota_spend(ses, len(plan) * db.COST["search"] + charts + -(-len(missing) // 50))
+            db.quota_spend(ses, len(plan) * db.COST["search"], "search")
+            db.quota_spend(ses, charts + -(-len(missing) // 50))
         return [to_trend(item, source, now) for item, source in raw.values()]
 
     @staticmethod
@@ -157,19 +158,17 @@ class IdentificationAgent(Agent):
         return plan
 
     def scan_budget_ok(self) -> tuple[bool, int, int]:
-        """(ok, units left today, units reserved for today's uploads)."""
+        """(ok, searches left in today's search.list bucket, searches one scan needs).
+
+        Uploads have their own bucket now, so a scan can't eat into them; it only needs its searches plus a
+        little of the general pool (charts and video lookups, 1 unit each)."""
         active = channels.active(self.s)
-        daily_uploads = sum(
-            channels.quotas(ch)[fmt][0] / channels.quotas(ch)[fmt][1]
-            for ch in active
-            for fmt in ("short", "long")
-        )
-        reserve = round(daily_uploads + 1) * (db.COST["upload"] + db.COST["thumbnail"])
         searches = sum(len(ch.trend_queries) for ch in active)
-        needed = (searches + 2 * len(active)) * db.COST["search"] + 50
+        needed = (searches + 2 * len(active)) * db.COST["search"]
         with db.session(self.s.db_path) as ses:
-            left = self.s.youtube_daily_units - db.quota_used(ses)
-        return left - reserve >= needed, left, reserve
+            left = db.quota_left(ses, self.s, "search")
+            units_left = db.quota_left(ses, self.s, "units")
+        return left >= needed and units_left >= 200, left, needed
 
     def extract_topics(self) -> int:
         since = db.utcnow() - timedelta(days=self.s.trend_lookback_days)
@@ -343,12 +342,12 @@ class IdentificationAgent(Agent):
 
     def run(self) -> AgentResult:
         signals = self.collect_signals()  # free: Google Trends + RSS, every scan
-        ok, left, reserve = self.scan_budget_ok()
+        ok, left, needed = self.scan_budget_ok()
         if not ok:
             self.route_shared()
             added = self.extract_topics()  # still use trends already collected
             return AgentResult(
-                summary=f"scan postponed: {left:,} API units left today, {reserve:,} kept for uploads",
+                summary=f"scan postponed: {left} searches left in today's YouTube quota, a scan needs {needed}",
                 produced=added,
             )
         trends = self.collect()

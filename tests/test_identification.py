@@ -106,9 +106,11 @@ def test_search_plan_is_lean_and_budget_reserves_uploads(make_ctx, settings):
     assert len(plan) == 9 + 4  # every query short, first two per channel also medium
     agent = IdentificationAgent(make_ctx())
     assert agent.scan_budget_ok()[0]
-    with db.session(settings.db_path) as ses:
-        db.quota_spend(ses, 7000)
-    ok, left, reserve = agent.scan_budget_ok()
-    assert not ok and left == 3000 and reserve >= 3 * 1650
+    with db.session(settings.db_path) as ses:  # search.list has its own bucket (100 calls/day)
+        db.quota_spend(ses, settings.youtube_daily_searches - 3, "search")
+    ok, left, needed = agent.scan_budget_ok()
+    assert not ok and left == 3 and needed > 3
+    with db.session(settings.db_path) as ses:  # uploads never touch the search bucket
+        assert db.quota_used(ses, "upload") == 0
     result = agent.run()
     assert "scan postponed" in result.summary

@@ -5,7 +5,7 @@ plans original videos, writes and fact-checks scripts, voices them, edits them w
 checks everything against safety and Indian IT rules, and uploads only what **you** approve, from
 your phone (Telegram) or the web portal.
 
-Two channels, two language lanes: **English** and **Hindi (Hinglish, AIguruHindi)**.
+Two channels, two language lanes: **English** and **Hindi (Hinglish)**.
 
 ## How it works
 

@@ -188,7 +188,7 @@ def test_scheduler_fills_guaranteed_shorts_in_priority_order_then_extras(setting
     assert sched.plan == {"main-en": {"short": 2}, "aiguru-hi": {"short": 1}}
     settings.daily_compute_hours = (short * 1.5) / 60  # room for 1
     sched = scheduler.build(settings)
-    assert sched.plan == {"main-en": {"short": 1}} and sched.skipped[0][0] == "AIguruHindi"
+    assert sched.plan == {"main-en": {"short": 1}} and sched.skipped[0][0] == "Daily News World"
     channels.update(settings, "aiguru-hi", {"boost_until": (db.utcnow() + timedelta(days=1)).isoformat()})
     assert scheduler.build(settings).plan == {"aiguru-hi": {"short": 1}}  # boosted: treated as rank 0
 
@@ -227,7 +227,7 @@ def test_uploads_wait_when_the_api_quota_is_used_up(make_ctx, settings, tmp_path
     vid = _rendered(settings, tmp_path)
     with db.session(settings.db_path) as ses:
         db.set_video_status(ses, vid, VideoStatus.approved)
-        db.quota_spend(ses, settings.youtube_daily_units - 1000)  # less than one upload left
+        db.quota_spend(ses, settings.youtube_daily_uploads, "upload")  # today's upload bucket is used up
     ctx = make_ctx()
     result = UploaderAgent(ctx).run()
     assert not ctx.overrides["youtube_publisher"].uploads and _status(settings, vid) == VideoStatus.approved
@@ -248,6 +248,8 @@ def test_youtube_quota_errors_postpone_instead_of_failing(make_ctx, settings, tm
     ctx.overrides["youtube_publisher"].upload = refuse
     result = UploaderAgent(ctx).run()
     assert _status(settings, vid) == VideoStatus.approved and "refused more uploads" in " ".join(result.notes)
+    with db.session(settings.db_path) as ses:  # the upload bucket counts as full; other calls still allowed
+        assert db.quota_left(ses, settings, "upload") == 0 and db.quota_left(ses, settings, "units") > 0
 
 
 def test_a_backlog_uploads_in_channel_priority_order(make_ctx, settings, tmp_path):
@@ -259,7 +261,7 @@ def test_a_backlog_uploads_in_channel_priority_order(make_ctx, settings, tmp_pat
         for vid in (older, newer):
             db.set_video_status(ses, vid, VideoStatus.approved)
         # room for exactly one upload today
-        db.quota_spend(ses, settings.youtube_daily_units - db.COST["upload"] - 1)
+        db.quota_spend(ses, settings.youtube_daily_uploads - 1, "upload")
     UploaderAgent(make_ctx()).run()
     assert _status(settings, newer) == VideoStatus.published  # top channel first, despite being newer
     assert _status(settings, older) == VideoStatus.approved  # waits for the reset
@@ -271,7 +273,7 @@ def test_running_out_of_upload_quota_never_stops_production(settings):
         "main-en",
         {"min_shorts_per_day": 3, "shorts_per_day": 3, "long_per_week": 0, "community_per_week": 0},
     )
-    settings.youtube_daily_units, settings.youtube_scan_reserve_units = 6_000, 2_500  # room for 2 uploads
+    settings.youtube_daily_uploads = 2  # room for 2 uploads
     sched = scheduler.build(settings)
     assert sched.upload_slots == 2 and sched.plan == {"main-en": {"short": 3}}  # all 3 made; 1 waits
 
@@ -382,3 +384,17 @@ def test_queued_replacement_uploads_first_and_hides_the_old_copy(make_ctx, setti
     with db.session(settings.db_path) as ses:
         assert ses.get(db.Video, vid).artifacts["youtube_url"] == "https://youtu.be/yt1"
     assert "replaced" in " ".join(result.notes)
+
+
+def test_uploads_use_their_own_quota_bucket(make_ctx, settings, tmp_path):
+    """Google's 2026 rules: videos.insert costs 1 from a 100/day bucket, not 1,600 of the 10,000 units."""
+    vids = [_rendered(settings, tmp_path) for _ in range(6)]
+    with db.session(settings.db_path) as ses:
+        for vid in vids:
+            db.set_video_status(ses, vid, VideoStatus.approved)
+        db.quota_spend(ses, 9_000)  # a busy research day in the general pool doesn't block uploads
+    channels.update(settings, "main-en", {"min_upload_gap_hours": 0})
+    UploaderAgent(make_ctx()).run()
+    assert all(_status(settings, v) == VideoStatus.published for v in vids)
+    with db.session(settings.db_path) as ses:
+        assert db.quota_used(ses, "upload") == 6 and db.quota_used(ses) == 9_000

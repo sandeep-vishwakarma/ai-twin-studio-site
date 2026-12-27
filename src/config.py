@@ -107,8 +107,12 @@ class Settings(BaseSettings):
     youtube_account: str = "mysocialsiteincome@gmail.com"
     youtube_category_id: str = "28"
     youtube_privacy: Literal["private", "unlisted", "public"] = "private"
-    # YouTube Data API units per day for the whole Google Cloud project (raise it when YouTube grants more)
+    # YouTube Data API daily limits for the Google Cloud project (raise them when YouTube grants more).
+    # Uploads (videos.insert) and searches (search.list) have their own buckets, 1 per call; everything
+    # else (video/channel lookups, thumbnails, edits) shares the general units pool.
     youtube_daily_units: int = 10_000
+    youtube_daily_uploads: int = 100
+    youtube_daily_searches: int = 100
     # Production never waits for the upload quota: finished videos queue up and upload in channel priority
     # after each daily reset. >0 pauses new videos once this many are waiting for upload (stale-trend guard).
     upload_backlog_limit: int = 0

@@ -109,10 +109,12 @@ def health(s: Settings) -> list[dict]:
     add("Telegram", bool(s.telegram_bot_token and s.telegram_chat_id), "phone approvals")
     with db.session(s.db_path) as ses:
         used = db.quota_used(ses)
+        uploads = db.quota_used(ses, "upload")
     add(
         "YouTube API quota today",
-        used < 9000,
-        f"{used:,} of {s.youtube_daily_units:,} units used (resets midnight US Pacific)",
+        used < 0.9 * s.youtube_daily_units and uploads < s.youtube_daily_uploads,
+        f"{uploads} of {s.youtube_daily_uploads} uploads, {used:,} of {s.youtube_daily_units:,} units used "
+        "(resets midnight US Pacific)",
     )
     free = shutil.disk_usage(s.data_path if s.data_path.exists() else "/").free / 2**30
     add("Disk space", free > 20, f"{free:.0f} GB free")

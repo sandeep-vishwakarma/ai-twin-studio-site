@@ -144,28 +144,35 @@ class UploaderAgent(Agent):
                     )
                 notes.append(f"#{v.id}: final video missing — not uploaded")
                 continue
-            need = db.COST["upload"] + (db.COST["thumbnail"] if v.format == "long" else 0)
+            need_units = db.COST["thumbnail"] if v.format == "long" else 0
             with db.session(self.s.db_path) as ses:
-                left = self.s.youtube_daily_units - db.quota_used(ses)
-            if left < need:  # out of API quota: stays approved, goes first after the reset
+                uploads_left = db.quota_left(ses, self.s, "upload")
+                units_left = db.quota_left(ses, self.s, "units")
+            if (
+                uploads_left < db.COST["upload"] or units_left < need_units
+            ):  # stays approved; first after reset
                 notes.append(
-                    f"⏳ YouTube API quota for today is used up ({left:,} units left) — #{v.id} and any other "
-                    "approved videos upload after the daily reset (13:30 IST)"
+                    f"⏳ YouTube API quota for today is used up ({uploads_left} uploads, {units_left:,} units "
+                    f"left) — #{v.id} and any other approved videos upload after the daily reset (13:30 IST)"
                 )
                 break
             title, description, tags = build_metadata(v, self.s.description_ai_disclosure)
             try:
                 yt_id = self._upload(yt, final, title, description, tags, ch, v)
             except QuotaExceeded as e:
-                with db.session(self.s.db_path) as ses:  # YouTube says we're out: count today as full
-                    db.quota_spend(ses, max(0, self.s.youtube_daily_units - db.quota_used(ses)))
+                with db.session(
+                    self.s.db_path
+                ) as ses:  # YouTube says we're out: count today's uploads as full
+                    db.quota_spend(ses, db.quota_left(ses, self.s, "upload"), "upload")
                 notes.append(f"⏳ YouTube refused more uploads today ({e}) — waiting for the daily reset")
                 break
             with db.session(self.s.db_path) as ses:
-                db.quota_spend(ses, db.COST["upload"])
+                db.quota_spend(ses, db.COST["upload"], "upload")
             url = f"https://youtu.be/{yt_id}"
             if v.format == "long" and v.artifacts.get("thumbnail"):
                 try:
+                    with db.session(self.s.db_path) as ses:
+                        db.quota_spend(ses, db.COST["thumbnail"])
                     yt.set_thumbnail(yt_id, Path(v.artifacts["thumbnail"]))
                 except Exception as e:  # custom thumbnails need a verified channel
                     notes.append(
@@ -211,10 +218,12 @@ class UploaderAgent(Agent):
     def replace_pending(self) -> tuple[int, list[str]]:
         done, notes = 0, []
         for item in pending_replacements(self.s):
+            need_units = db.COST["list"] + db.COST["update"]  # read + hide the old copy
             with db.session(self.s.db_path) as ses:
-                left = self.s.youtube_daily_units - db.quota_used(ses)
+                uploads_left = db.quota_left(ses, self.s, "upload")
+                units_left = db.quota_left(ses, self.s, "units")
                 v = ses.get(db.Video, item["video_id"])
-            if v is None or left < db.COST["upload"] + 60:
+            if v is None or uploads_left < db.COST["upload"] or units_left < need_units:
                 break  # wait for the daily reset
             ch = channels.of_video(self.s, v)
             yt = self.ctx.youtube_publisher_for(ch)
@@ -247,7 +256,8 @@ class UploaderAgent(Agent):
             ) as e:  # the new copy is up either way; tell you if the old one couldn't be hidden
                 hidden = f"could NOT be set to private ({str(e)[:80]}) — do it in YouTube Studio"
             with db.session(self.s.db_path) as ses:
-                db.quota_spend(ses, db.COST["upload"] + 52)
+                db.quota_spend(ses, db.COST["upload"], "upload")
+                db.quota_spend(ses, db.COST["list"] + db.COST["update"])
                 p = ses.exec(
                     select(db.Publication).where(
                         db.Publication.video_id == v.id, db.Publication.platform == "youtube"

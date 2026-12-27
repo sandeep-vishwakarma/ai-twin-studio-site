@@ -83,7 +83,7 @@ function Field({ field, value, onChange, dirty }) {
   } else if (kind === "languages") {
     input = (
       <div className="flex gap-4 pt-1">
-        {[["en", "English"], ["hi", "Hindi (AIguruHindi)"]].map(([code, name]) => (
+        {[["en", "English"], ["hi", "Hindi"]].map(([code, name]) => (
           <label key={code} className="flex items-center gap-2 text-sm">
             <input
               type="checkbox"

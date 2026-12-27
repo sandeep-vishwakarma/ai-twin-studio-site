@@ -75,10 +75,10 @@ export default function Network() {
           <LiveEvents />
         </section>
         <section className="card space-y-4">
-          <div className="label">YouTube API quota today</div>
-          <Ring value={d.quota.used} max={d.quota.limit} color="#6366f1" big={`${Math.round((d.quota.used / d.quota.limit) * 100)}%`} small={`${d.quota.used.toLocaleString()} / ${d.quota.limit.toLocaleString()} units`} />
+          <div className="label">YouTube uploads today</div>
+          <Ring value={d.quota.uploads_used} max={d.quota.uploads_limit} color="#6366f1" big={`${d.quota.uploads_used} / ${d.quota.uploads_limit}`} small={`uploads · ${d.quota.used.toLocaleString()} / ${d.quota.limit.toLocaleString()} other units`} />
           <p className="text-sm text-slate-500">
-            About {d.quota.upload_slots} uploads/day fit the free quota. Production never waits for the quota: finished videos queue and upload in your channel priority after each reset (13:30 IST).
+            YouTube allows {d.quota.uploads_limit} uploads/day ({d.quota.uploads_used} used today) and {d.quota.limit.toLocaleString()} units/day for everything else. Production never waits for the quota: if it runs out, finished videos queue and upload in your channel priority after the reset (13:30 IST).
             <Link to="/settings" className="ml-1 text-indigo-600 hover:underline">Raise the limit after YouTube approves more →</Link>
           </p>
         </section>

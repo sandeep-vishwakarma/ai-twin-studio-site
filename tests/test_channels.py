@@ -59,7 +59,7 @@ def test_channel_name_on_video_corner_and_intro_card(settings):
         "segments": [{"narration": "Hook."}, {"narration": channels.intro(hi)}, {"narration": "Point."}]
     }
     brand = brand_for(hi, script)
-    assert brand["name"] == "AIguruHindi" and brand["intro_index"] == 1
+    assert brand["name"] == "Daily News World" and brand["intro_index"] == 1
     timeline = {
         "duration": 20.0,
         "segments": [{"start": 0, "end": 2}, {"start": 2.2, "end": 4.0}, {"start": 4.2, "end": 20}],
@@ -67,7 +67,7 @@ def test_channel_name_on_video_corner_and_intro_card(settings):
     subs = add_branding(pysubs2.SSAFile(), (1080, 1920), timeline, "Arial", brand)
     corner = next(e for e in subs if e.style == "Brand")
     card = next(e for e in subs if e.style == "NameCard")
-    assert corner.start == 0 and corner.end >= 20000 and corner.text == "AIguruHindi"
+    assert corner.start == 0 and corner.end >= 20000 and corner.text == "Daily News World"
     assert subs.styles["Brand"].alignment == pysubs2.Alignment.TOP_LEFT  # clear of the Shorts buttons
     assert card.start == 2200 and card.end <= 4400  # while the intro line is spoken
     channels.update(settings, "aiguru-hi", {"show_name_bug": False})

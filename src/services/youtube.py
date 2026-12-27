@@ -29,7 +29,7 @@ def _iso(dt: datetime) -> str:
 
 
 class YouTubeReader:
-    """Read-only access with an API key. Quota: search = 100 units, videos.list = 1 (10,000/day)."""
+    """Read-only access with an API key. Quota: search.list = 1 from its own 100/day bucket; videos.list = 1 unit (10,000/day pool)."""
 
     def __init__(self, api_key: str, service: Any | None = None):
         if service is None:

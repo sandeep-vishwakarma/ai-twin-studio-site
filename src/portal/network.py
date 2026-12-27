@@ -27,6 +27,8 @@ def overview(s: Settings) -> dict:
         videos = list(ses.exec(select(db.Video).where(db.Video.updated_at >= now - timedelta(days=60))))
         pubs = list(ses.exec(select(db.Publication).where(db.Publication.platform == "youtube")))
         quota = db.quota_used(ses)
+        uploads_used = db.quota_used(ses, "upload")
+        searches_used = db.quota_used(ses, "search")
         ideas = Counter(
             slug for slug in ses.exec(select(db.Topic.channel).where(db.Topic.status == db.TopicStatus.idea))
         )
@@ -101,9 +103,11 @@ def overview(s: Settings) -> dict:
             "used": quota,
             "limit": s.youtube_daily_units,
             "upload_slots": sched.upload_slots,
-            "uploads_left": max(
-                0, (s.youtube_daily_units - quota) // (db.COST["upload"] + db.COST["thumbnail"])
-            ),
+            "uploads_used": uploads_used,
+            "uploads_limit": s.youtube_daily_uploads,
+            "uploads_left": max(0, s.youtube_daily_uploads - uploads_used),
+            "searches_used": searches_used,
+            "searches_limit": s.youtube_daily_searches,
         },
         "capacity": {
             "hours": round(sched.capacity_min / 60, 1),

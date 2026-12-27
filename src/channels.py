@@ -2,7 +2,7 @@
 
 Channels live in the `channels` table (edit them in the portal › Channels or with `twin channel …`).
 The first run seeds the two original channels from the old per-language settings, so nothing changes
-for them: `main-en` (the English channel) and `aiguru-hi` (AIguruHindi). Language traits that are the
+for them: `main-en` (the English channel) and `aiguru-hi` (the Hindi channel, now Daily News World). Language traits that are the
 same for every channel in a language (fonts, Whisper model, Kokoro language) stay in src/languages.py.
 """
 
@@ -26,7 +26,7 @@ def _seed(s: Settings) -> list[Channel]:
     hi = LANGS["hi"]
     return [
         Channel(
-            slug="aiguru-hi", name="AIguruHindi", language="hi", priority_rank=1,
+            slug="aiguru-hi", name="Daily News World", language="hi", priority_rank=1,
             enabled="hi" in s.languages, niche=s.niche, audience=hi.audience,
             shorts_per_day=s.hi_shorts_per_day, min_shorts_per_day=min(1, s.hi_shorts_per_day),
             long_per_week=s.hi_long_per_week, community_per_week=s.hi_community_per_week,

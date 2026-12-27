@@ -358,7 +358,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("channels", "youtube_category", "VARCHAR NOT NULL DEFAULT ''"),
 ]
 
-# Before channels, the language code was the channel: en → the English channel, hi → AIguruHindi.
+# Before channels, the language code was the channel: en → the English channel, hi → the Hindi channel (slug aiguru-hi, now Daily News World).
 LEGACY_CHANNEL_SQL = "CASE language WHEN 'hi' THEN 'aiguru-hi' ELSE 'main-en' END"
 
 
@@ -590,10 +590,15 @@ def kv_set(s: Session, key: str, value: str) -> None:
     s.flush()
 
 
-# --- YouTube API quota (10,000 units/day, resets at midnight Pacific time) ----------
+# --- YouTube API quota (resets at midnight Pacific time) ---------------------------------
+# Google's rules since 2026 (developers.google.com/youtube/v3/determine_quota_cost): videos.insert and
+# search.list each have their own bucket (default 100 calls/day, 1 per call); every other method shares the
+# general pool (default 10,000 units/day).
 
 YOUTUBE_DAILY_UNITS = 10_000
-COST = {"search": 100, "list": 1, "upload": 1600, "thumbnail": 50}
+COST = {"search": 1, "list": 1, "upload": 1, "thumbnail": 50, "update": 50}
+BUCKETS = ("units", "upload", "search")
+_BUCKET_KEY = {"units": "yt_quota", "upload": "yt_uploads", "search": "yt_searches"}
 
 
 def _quota_day() -> str:
@@ -602,9 +607,21 @@ def _quota_day() -> str:
     return datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
 
 
-def quota_used(s: Session) -> int:
-    return int(kv_get(s, f"yt_quota:{_quota_day()}", "0"))
+def quota_used(s: Session, bucket: str = "units") -> int:
+    return int(kv_get(s, f"{_BUCKET_KEY[bucket]}:{_quota_day()}", "0"))
 
 
-def quota_spend(s: Session, units: int) -> None:
-    kv_set(s, f"yt_quota:{_quota_day()}", str(quota_used(s) + units))
+def quota_spend(s: Session, units: int, bucket: str = "units") -> None:
+    kv_set(s, f"{_BUCKET_KEY[bucket]}:{_quota_day()}", str(quota_used(s, bucket) + units))
+
+
+def quota_limit(settings, bucket: str = "units") -> int:
+    return {
+        "units": settings.youtube_daily_units,
+        "upload": settings.youtube_daily_uploads,
+        "search": settings.youtube_daily_searches,
+    }[bucket]
+
+
+def quota_left(s: Session, settings, bucket: str = "units") -> int:
+    return max(0, quota_limit(settings, bucket) - quota_used(s, bucket))

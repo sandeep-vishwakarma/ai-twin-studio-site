@@ -66,7 +66,7 @@ def test_planning_fills_each_language_lane(make_ctx, settings):
     llm = FakeLLM(ContentPlan=[make_plan(), make_plan()])
     result = PlanningAgent(make_ctx(llm=llm)).run()
     assert result.produced == 2
-    assert "Indian viewers" in llm.calls[0][1][0]["content"]  # AIguruHindi is priority 1, planned first
+    assert "Indian viewers" in llm.calls[0][1][0]["content"]  # Daily News World (aiguru-hi) is priority 1, planned first
     with db.session(settings.db_path) as ses:
         assert sorted(v.language for v in ses.exec(db.select(db.Video)).all()) == ["en", "hi"]
 
