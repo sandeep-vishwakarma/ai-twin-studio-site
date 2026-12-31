@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { istHour } from "../ist.js";
 import { Link } from "react-router-dom";
 import {
   AlertTriangle, ArrowUpRight, BookOpen, CheckCircle2, Clock, Eye, Factory, Hand, Lightbulb, Pause, Play, Rocket, Sparkles,
@@ -11,13 +11,14 @@ import { useGlobalChannel } from "../components/shell.jsx";
 import { fromNow } from "../components/production.jsx";
 import { EventList } from "./Dashboard.jsx";
 import { PublishedViews } from "../components/published.jsx";
+import { useUrlState } from "../components/nav.jsx";
 
 const n = (x) => Intl.NumberFormat("en", { notation: "compact" }).format(x || 0);
-const greeting = () => { const h = new Date().getHours(); return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening"; };
+const greeting = () => { const h = istHour(); return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening"; };
 
 export default function Network() {
   const q = useApi("/network", { refetchInterval: 8000 });
-  const [filter, setFilter] = useState("all");
+  const [filter, setFilter] = useUrlState("show", "all");
   if (!q.data) return <NetworkSkeleton />;
   const d = q.data;
   const k = d.kpis;
@@ -174,6 +175,11 @@ function ChannelCard({ c }) {
             </Link>
           )}
           {c.paused_reason && <div className="flex items-center gap-1.5 rounded-lg bg-rose-50 px-2 py-1.5 text-rose-700"><Pause className="h-3.5 w-3.5" /> {c.paused_reason}</div>}
+          {c.upload_block && (
+            <div className="flex items-center gap-1.5 rounded-lg bg-amber-50 px-2 py-1.5 text-amber-900" title={c.upload_block.reason}>
+              <Clock className="h-3.5 w-3.5" /> YouTube upload limit reached · uploads try again {fromNow(c.upload_block.until)}
+            </div>
+          )}
           {!c.paused_reason && c.enabled && (planned || c.skipped_today) && (
             <div className={`flex items-center gap-1.5 rounded-lg px-2 py-1.5 ${c.skipped_today ? "bg-slate-100 text-slate-600" : "bg-indigo-50 text-indigo-900"}`}>
               {c.skipped_today ? <Clock className="h-3.5 w-3.5" /> : <Zap className="h-3.5 w-3.5" />}

@@ -25,6 +25,31 @@ class TopicCandidates(BaseModel):
     topics: list[TopicCandidate]
 
 
+# --- Thumbnail ----------------------------------------------------------------------
+
+Pose = Literal["smile", "serious", "shocked", "pointing", "thinking", "worried"]
+
+
+class ThumbBrief(BaseModel):
+    """What the thumbnail says and shows (src/thumbbrief.py checks it, src/render/thumbs draws it)."""
+
+    hook: str = Field(
+        description="2–4 punchy words in the video's language and script (Devanagari for Hindi). It must "
+        "make people curious and add to the title — never repeat the title. Patterns: a number said in the "
+        "video, a warning, a contrast (X vs Y), a surprising claim the video proves"
+    )
+    kicker: str = Field(default="", description="optional 1–3 word label, e.g. '2027 UPDATE' or 'सच या झूठ?'")
+    number: str = Field(
+        default="",
+        description="optional single number/amount from the script, e.g. '₹5 लाख' or '3'; empty if none",
+    )
+    visual: str = Field(
+        description="English: the one thing the background must show so the topic is obvious at a glance, "
+        "e.g. 'aadhaar card and smartphone', 'electric car charging', 'world map middle east'"
+    )
+    pose: Pose = Field(default="smile", description="presenter expression that fits the hook")
+
+
 # --- Planning agent -----------------------------------------------------------------
 
 
@@ -64,7 +89,18 @@ class ChapterNarration(BaseModel):
 
 
 SceneKind = Literal[
-    "clip", "title", "bullets", "stat", "compare", "steps", "checklist", "alert", "quote", "timeline"
+    "clip",
+    "title",
+    "bullets",
+    "stat",
+    "compare",
+    "steps",
+    "checklist",
+    "alert",
+    "quote",
+    "timeline",
+    "article",
+    "page",
 ]
 
 
@@ -83,6 +119,7 @@ class Scene(BaseModel):
     rows: list[list[str]] = Field(
         default_factory=list, description="compare: rows of [feature, value, value]"
     )
+    source_url: str = Field(default="", description="leave empty")  # set by code: page screenshots only
 
 
 class Shot(BaseModel):

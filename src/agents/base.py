@@ -31,10 +31,39 @@ class Context:
     settings: Settings
     overrides: dict[str, Any] = field(default_factory=dict)
 
+    made: set[str] = field(default_factory=set)  # services built here (not injected by tests)
+
     def _get(self, name: str, factory):
         if name not in self.overrides:
             self.overrides[name] = factory()
+            self.made.add(name)
         return self.overrides[name]
+
+    def release_voice(self) -> int:
+        """Drop the voice + speech-check models (~4–6 GB) once voicing is done, so rendering and the
+        next writing step don't push the Mac into swap. They load again on the next voicing."""
+        names = [n for n in self.made if n == "asr" or n.startswith(("tts", "clone:", "asr:"))]
+        for n in names:
+            self.overrides.pop(n, None)
+            self.made.discard(n)
+        if names:
+            try:  # mlx_whisper keeps its own copy of the last model
+                from mlx_whisper.transcribe import ModelHolder
+
+                ModelHolder.model = None
+                ModelHolder.model_path = None
+            except Exception:  # best effort, never fail a cycle over cleanup
+                pass
+            import gc
+
+            gc.collect()
+            try:
+                import mlx.core as mx
+
+                mx.clear_cache()
+            except Exception:  # best effort
+                pass
+        return len(names)
 
     @cached_property
     def llm(self) -> LLM:

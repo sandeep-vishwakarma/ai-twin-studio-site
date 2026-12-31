@@ -43,6 +43,9 @@ class MaintenanceAgent(Agent):
     def run(self) -> AgentResult:
         freed = self.clean_up()
         purged = self.purge_third_party()
+        from src import ai_writer
+
+        purged += ai_writer.cleanup(self.s.db_path)  # AI call log: 90 days
         backup = self.backup()
         rotated = self.rotate_logs()
         notes = []

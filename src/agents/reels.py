@@ -201,10 +201,10 @@ class ReelsAgent(Agent):
         """Keyword searches only while the search bucket keeps room for the trend scans."""
         with db.session(self.s.db_path) as ses:
             left = db.quota_left(ses, self.s, "search")
-            searched = int(db.kv_get(ses, f"reels_searches:{db.utcnow().date()}", "0") or 0)
+            searched = int(db.kv_get(ses, f"reels_searches:{db.ist_date()}", "0") or 0)
             if left < REELS_SEARCH_RESERVE or searched >= per_day * max(1, len(channels.active(self.s))):
                 return False
-            db.kv_set(ses, f"reels_searches:{db.utcnow().date()}", str(searched + 1))
+            db.kv_set(ses, f"reels_searches:{db.ist_date()}", str(searched + 1))
         return True
 
     # --- 2–3. keep & score --------------------------------------------------------------------

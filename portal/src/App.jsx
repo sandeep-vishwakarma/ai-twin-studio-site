@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { Toaster } from "./components/toast.jsx";
+import { ScrollMemory } from "./components/nav.jsx";
 import { CommandPalette, NAV, Sidebar, Topbar, usePaletteHotkey, useTheme } from "./components/shell.jsx";
 import Network from "./pages/Network.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
@@ -16,6 +17,8 @@ import Learning from "./pages/Learning.jsx";
 import Channels from "./pages/Channels.jsx";
 import ChannelPage from "./pages/ChannelPage.jsx";
 import Reels from "./pages/Reels.jsx";
+import AIWriter from "./pages/AIWriter.jsx";
+import ShortsFeed from "./pages/ShortsFeed.jsx";
 
 function MobileNav() {
   return (
@@ -34,6 +37,7 @@ export default function App() {
   usePaletteHotkey(setPalette);
   return (
     <div className="flex min-h-screen">
+      <ScrollMemory />
       <Sidebar onPalette={() => setPalette(true)} />
       <div className="min-w-0 flex-1">
         <MobileNav />
@@ -48,6 +52,8 @@ export default function App() {
             <Route path="/content" element={<ContentList />} />
             <Route path="/content/:id" element={<ContentDetail />} />
             <Route path="/reels" element={<Reels />} />
+            <Route path="/feed" element={<ShortsFeed />} />
+            <Route path="/ai" element={<AIWriter />} />
             <Route path="/trends" element={<Trends />} />
             <Route path="/library" element={<Library />} />
             <Route path="/learning" element={<Learning />} />

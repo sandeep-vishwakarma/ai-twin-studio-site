@@ -40,7 +40,7 @@ export function Format({ value }) {
   return <span className={`text-xs font-semibold uppercase ${FORMAT_STYLE[value] || ""}`}>{value}</span>;
 }
 
-// The API returns UTC times without a zone suffix; show them in local time.
+// The API returns UTC times (some without a zone suffix); they are shown in IST (see ist.js).
 export function asDate(value) {
   if (!value) return null;
   return new Date(/[zZ]|[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`);

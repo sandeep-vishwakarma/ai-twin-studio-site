@@ -181,3 +181,54 @@ def test_switching_voice_revoices_cached_sections(tmp_path):
     assert asr.calls == first  # same voice: every section reused
     voice_script(script, tmp_path / "my_voice.wav", tmp_path, tts, asr)
     assert asr.calls == 2 * first  # different voice: everything voiced again
+
+
+def test_voice_fx_filter_and_channel_clamps():
+    from types import SimpleNamespace
+
+    from src.audio.fx import VoiceFx
+
+    assert not VoiceFx().active and VoiceFx().filter(24000) == "anull"
+    f = VoiceFx(tempo=1.08, pitch=-1.2, reverb=1.0).filter(24000)
+    assert "asetrate=" in f and "atempo=" in f and "aecho=" in f and "equalizer" in f
+    assert VoiceFx(tempo=1.08).filter(24000) == "atempo=1.08000"
+    ch = SimpleNamespace(voice_tempo=9, voice_pitch=-9, voice_reverb=-1)
+    assert VoiceFx.of(ch) == VoiceFx(1.5, -4.0, 0.0)
+    assert VoiceFx.of(SimpleNamespace()) == VoiceFx()  # channels without the fields stay untouched
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_voice_fx_speeds_up_audio_and_timings_together(tmp_path):
+    from src.audio.fx import VoiceFx
+
+    script = make_script()
+    t0 = FakeTTS()
+    plain = voice_script(script, tmp_path / "ref.wav", tmp_path / "a", t0, FakeASR(t0))
+    fast_dir = tmp_path / "b"
+    tts = FakeTTS()
+    fast = voice_script(script, tmp_path / "ref.wav", fast_dir, tts, FakeASR(tts),
+                        fx=VoiceFx(tempo=1.25, pitch=-1.2, reverb=1.0))  # fmt: skip
+    p_tl, f_tl = json.loads(plain.timeline.read_text()), json.loads(fast.timeline.read_text())
+    assert abs(f_tl["duration"] - p_tl["duration"] / 1.25) < 0.02 * p_tl["duration"]  # ~25% faster
+    with wave.open(str(fast.voice)) as f:  # timings match the real (shorter) audio exactly
+        assert f.getframerate() == 24000
+        assert abs(f.getnframes() / 24000 - f_tl["duration"]) < 0.01
+        scale = f_tl["duration"] / p_tl["duration"]
+    assert abs(f_tl["segments"][1]["start"] - p_tl["segments"][1]["start"] * scale) < 0.01
+    pw, fw = json.loads(plain.words.read_text()), json.loads(fast.words.read_text())
+    assert abs(fw[-1]["end"] - pw[-1]["end"] * scale) < 0.01
+
+
+def test_release_voice_drops_only_models_it_built(settings):
+    from src.agents.base import Context
+
+    ctx = Context(settings, {"tts": "injected fake"})
+    ctx._get("clone:hi", lambda: "clone model")
+    ctx._get("asr:hi", lambda: "whisper")
+    ctx._get("youtube_reader", lambda: "reader")
+    assert ctx.release_voice() == 2
+    assert ctx.overrides == {
+        "tts": "injected fake",
+        "youtube_reader": "reader",
+    }  # fakes + other services stay
+    assert ctx._get("clone:hi", lambda: "reloaded") == "reloaded"  # loads again on the next voicing

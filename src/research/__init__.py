@@ -401,6 +401,49 @@ def unsupported_numbers(sentence: str, facts: list[dict], year: int | None = Non
     return bad
 
 
+_PLAIN = {"india", "indian", "government", "scheme", "the", "and", "with", "from", "this", "that", "for",
+          "new", "will", "has", "have", "are", "was", "its", "per", "year", "years", "crore", "lakh", "rs"}  # fmt: skip
+
+
+def _names(text: str) -> set[str]:
+    """Distinctive Latin words (MSME, Nexon, CGTMSE, UPI) — Hindi scripts keep these in Latin letters."""
+    return {w for w in _latin_names(text) if len(w) >= 3 and w not in _PLAIN and not w.isdigit()}
+
+
+def backing_fact(line: str, facts: list[dict]) -> dict | None:
+    """The fact the line states, for an on-screen source: one whose number the line says (not a small
+    count or a year), else one sharing two distinctive names with it (or one rare acronym like CGTMSE)."""
+    said = [n for n in numbers(line) if not n.year and not n.name and not (n.bare and n.value <= 10)]
+    for f in facts or []:
+        if any(_backs(k, s, 0.03) for k in numbers(f.get("fact", "")) for s in said):
+            return f
+    names = _names(line)
+    best, score = None, 0
+    for f in facts or []:
+        shared = names & _names(f.get("fact", ""))
+        points = len(shared) + sum(1 for w in shared if len(w) >= 5)
+        if len(shared) >= 2 or any(len(w) >= 5 for w in shared):
+            if points > score:
+                best, score = f, points
+    return best
+
+
+def fact_needles(fact: dict) -> list[str]:
+    """What to look for on the source page: the fact's numbers as written ("6,000", "6000") first, then
+    its distinctive words — the page text holding most of them gets the highlight."""
+    out = []
+    for n in numbers(fact.get("fact", "")):
+        if n.year or (n.bare and n.value <= 10):
+            continue
+        digits = re.search(r"\d[\d,]*(?:\.\d+)?", n.written)
+        if digits:
+            out += [digits.group(0), digits.group(0).replace(",", "")]
+    words = [
+        w for w in re.findall(r"[A-Za-z][A-Za-z0-9-]{3,}", fact.get("fact", "")) if w.lower() not in _PLAIN
+    ]
+    return list(dict.fromkeys(x for x in out + words if len(x) >= 2))
+
+
 def credits(data: dict, script: str = "", limit: int = 4) -> list[str]:
     """Source lines for the description: the sources of the facts whose numbers the script says (or, when
     the script says none, the first few facts' sources)."""

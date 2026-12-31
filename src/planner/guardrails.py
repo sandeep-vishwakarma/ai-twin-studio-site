@@ -32,13 +32,38 @@ def estimate_seconds(text: str) -> float:
     return len(text.split()) / WORDS_PER_SECOND
 
 
+# Code read aloud: JSON keys, brackets, URLs, HTTP headers, snake_case names, function calls. The voice
+# can't say them and voice QA fails the whole video (#173: a JSON body in a Tech Jugad chapter).
+_CODE_RE = re.compile(
+    r'"[A-Za-z_]\w*"\s*:'  # "contents":
+    r"|[{}\[\]<>`]"  # brackets, backticks
+    r"|https?://|www\."  # URLs
+    r"|\b[a-z]+(?:[-\u2010\u2011][a-z]+)+:\s*\S"  # x-goog-api-key: … (also with Unicode hyphens)
+    r"|\b[a-z]+_[a-z_]+\b"  # snake_case
+    r"|\b\w+\(\)"  # call()
+)
+
+
+def code_problems(text: str) -> list[str]:
+    if m := _CODE_RE.search(text):
+        return [
+            f"the voice-over reads code aloud (“{m.group(0)}”) — say what to do in plain words; code, JSON, "
+            "URLs and key names belong on screen, never in the narration"
+        ]
+    return []
+
+
 def check_text(text: str) -> list[str]:
-    return policy_problems(text) + [
-        f"restricted persona / claim: “{m.group(0)}” — the presenter is never a "
-        "doctor, lawyer, financial advisor or news anchor"
-        for rx in _PERSONA_RE
-        if (m := rx.search(text))
-    ]
+    return (
+        policy_problems(text)
+        + code_problems(text)
+        + [
+            f"restricted persona / claim: “{m.group(0)}” — the presenter is never a "
+            "doctor, lawyer, financial advisor or news anchor"
+            for rx in _PERSONA_RE
+            if (m := rx.search(text))
+        ]
+    )
 
 
 def check_word_budget(text: str, lo: int, hi: int) -> list[str]:

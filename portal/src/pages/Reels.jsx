@@ -1,15 +1,15 @@
-import { useState } from "react";
 import { Ban, ExternalLink, Rocket, Star } from "lucide-react";
 import { useAction, useApi } from "../api.js";
 import { Ago, Empty, Loading } from "../components/ui.jsx";
 import { ChannelBadge, ChannelPicker } from "../components/channels.jsx";
 import { useGlobalChannel } from "../components/shell.jsx";
+import { useUrlState } from "../components/nav.jsx";
 
 const n = (x) => Intl.NumberFormat("en", { notation: "compact" }).format(x || 0);
 
 export default function Reels() {
   const [channel, setChannel] = useGlobalChannel();
-  const [status, setStatus] = useState("");
+  const [status, setStatus] = useUrlState("status");
   const params = new URLSearchParams(Object.entries({ channel, status }).filter(([, v]) => v)).toString();
   const reels = useApi(`/reels?${params}`, { refetchInterval: 60000 });
   const signals = useApi(`/signals?limit=40${channel ? `&channel=${channel}` : ""}`, { refetchInterval: 60000 });

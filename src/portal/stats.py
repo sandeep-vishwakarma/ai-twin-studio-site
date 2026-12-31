@@ -24,20 +24,42 @@ FUNNEL = [
 
 def output_by_day(s: Settings, days: int = 14) -> list[dict]:
     """Items created per day, split by format and channel (failed/rejected excluded)."""
-    since = db.utcnow() - timedelta(days=days - 1)
+    since = db.quota_since(days)  # midnight IST, `days` days ago
     buckets: dict[str, Counter] = defaultdict(Counter)
     with db.session(s.db_path) as ses:
-        rows = ses.exec(
-            select(db.Video).where(db.Video.created_at >= since.replace(hour=0, minute=0, second=0))
-        )
+        rows = ses.exec(select(db.Video).where(db.Video.created_at >= since))
         for v in rows:
             if v.status in (db.VideoStatus.failed, db.VideoStatus.rejected, db.VideoStatus.blocked):
                 continue
-            buckets[v.created_at.date().isoformat()][f"{v.format}_{v.channel}"] += 1
+            buckets[db.ist_date(v.created_at)][f"{v.format}_{v.channel}"] += 1
     out = []
     for i in range(days):
-        day = (since + timedelta(days=i)).date().isoformat()
+        day = db.ist_date(since + timedelta(days=i))
         out.append({"day": day[5:], **buckets.get(day, {})})
+    return out
+
+
+def published_by_day(s: Settings, days: int = 14) -> list[dict]:
+    """Uploads per day (IST, by publish time), split by format and channel, plus Shorts / Long totals."""
+    since = db.quota_since(days)
+    buckets: dict[str, Counter] = defaultdict(Counter)
+    with db.session(s.db_path) as ses:
+        rows = ses.exec(
+            select(db.Publication, db.Video)
+            .where(db.Publication.video_id == db.Video.id)
+            .where(db.Publication.status == "published")
+            .where(col(db.Publication.published_at).is_not(None))
+            .where(db.Publication.published_at >= since)
+        )
+        for pub, v in rows:
+            b = buckets[db.ist_date(pub.published_at)]
+            b[f"{v.format}_{v.channel}"] += 1
+            if v.format in ("short", "long"):
+                b[f"total_{v.format}"] += 1
+    out = []
+    for i in range(days):
+        day = db.ist_date(since + timedelta(days=i))
+        out.append({"day": day[5:], "total_short": 0, "total_long": 0, **buckets.get(day, {})})
     return out
 
 
@@ -114,7 +136,7 @@ def health(s: Settings) -> list[dict]:
         "YouTube API quota today",
         used < 0.9 * s.youtube_daily_units and uploads < s.youtube_daily_uploads,
         f"{uploads} of {s.youtube_daily_uploads} uploads, {used:,} of {s.youtube_daily_units:,} units used "
-        "(resets midnight US Pacific)",
+        f"(YouTube resets it at {db.ist_clock(db.youtube_reset_at())})",
     )
     free = shutil.disk_usage(s.data_path if s.data_path.exists() else "/").free / 2**30
     add("Disk space", free > 20, f"{free:.0f} GB free")

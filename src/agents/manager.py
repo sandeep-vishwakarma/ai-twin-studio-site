@@ -17,7 +17,7 @@ import logging
 import subprocess
 import time
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 
 from sqlmodel import func, select
@@ -26,6 +26,7 @@ from src import channels, db, finetune
 from src.agents.analytics import AnalyticsAgent
 from src.agents.base import Agent, AgentResult, Context
 from src.agents.content_verify import ContentVerifyAgent
+from src.agents.finetune_agent import FinetuneAgent
 from src.agents.guardian import GuardianAgent
 from src.agents.identification import IdentificationAgent
 from src.agents.maintenance import MaintenanceAgent
@@ -51,6 +52,7 @@ AGENTS: dict[str, type[Agent]] = {
         GuardianAgent,
         MaintenanceAgent,
         ReelsAgent,
+        FinetuneAgent,  # was missing: every cycle crashed with KeyError: 'finetune'
     )
 }
 
@@ -75,6 +77,10 @@ def _ist(when) -> str:
 def _warn(v: db.Video) -> str:
     warnings = v.artifacts.get("verify_warnings") or []
     return ("\n\n⚠️ Content Verify warnings:\n" + "\n".join(f"• {w}" for w in warnings)) if warnings else ""
+
+
+BUSY_PAUSE_S = 60  # between back-to-back cycles while videos are in the line (lets an approvals pass in)
+BUSY_MAX_CYCLES = 40  # safety cap for one `twin run`; the 30-min launchd timer starts the next batch
 
 
 class CycleBusy(RuntimeError):
@@ -115,6 +121,15 @@ class Manager:
         with db.session(self.s.db_path) as ses:
             last = db.last_successful_run(ses, agent)
         return last is None or db.utcnow() - last.started_at >= timedelta(hours=hours)
+
+    def _room_for_new(self) -> bool:
+        """New topics are only hunted while some channel can take new videos (its line isn't full)."""
+        from src.agents.planning import room_for_new
+
+        if room_for_new(self.s):
+            return True
+        self.report.append("⏸ identification: every channel's line is full — finishing those videos first")
+        return False
 
     def identification_due(self) -> bool:
         with db.session(self.s.db_path) as ses:
@@ -249,6 +264,10 @@ class Manager:
                     ]
                 ),
             )
+            thumb = Path(v.artifacts.get("thumbnail") or "")
+            if thumb.is_file():  # what viewers see before they click (long: thumbnail, Short: cover)
+                with contextlib.suppress(Exception):
+                    phone.send_file("photo", thumb, f"🖼 Thumbnail #{v.id}")
 
     def set_reject_reason(self, video_id: int, reason: str) -> str:
         if reason not in REJECT_REASONS:
@@ -399,14 +418,19 @@ class Manager:
     def cycle(self, wait_s: float = 300) -> list[str]:
         """Waits for a quick approvals pass to finish (they take seconds) rather than skipping a cycle."""
         with self._exclusive(wait_s):
-            return self._cycle()
+            try:
+                return self._cycle()
+            finally:
+                # nothing else needs the AI brain until the next cycle: give its ~8 GB back now
+                # instead of after Ollama's idle wait
+                self.ctx.llm.unload()
 
     def _cycle(self) -> list[str]:
         self.report = []
         self.ensure_ollama()
         self.run_agent("guardian")  # pause any channel with a problem before making more for it
-        self._publish_steps(wait_s=120)
-        if self.identification_due():
+        self._try_publish()
+        if self.identification_due() and self._room_for_new():
             self.run_agent("identification")
         self.run_agent("reels")  # breakout Shorts per channel; top channels are re-scanned more often
         if self._due("analytics", hours=6):
@@ -414,7 +438,7 @@ class Manager:
         self.run_agent("planning")
         self.run_agent("post_maker")
         self.run_agent("content_verify")  # newly verified videos are voiced on the next cycle
-        self._publish_steps(wait_s=120)
+        self._try_publish()
         if self._due("maintenance", hours=24):  # clean-up, database backup, log rotation
             self.run_agent("maintenance")
         if self._due("finetune", hours=72) and finetune.due(self.s):  # self-improvement, at most every 3 days
@@ -466,7 +490,7 @@ class Manager:
     def daily_digest(self, now=None) -> bool:
         """Once a day after 20:00 (your Mac's time): what happened today, what's waiting, quota used."""
 
-        now = now or datetime.now()
+        now = now or db.ist()  # the evening digest goes out after 8 pm IST
         if now.hour < 20 or not (phone := self.phone):
             return False
         with db.session(self.s.db_path) as ses:
@@ -496,6 +520,16 @@ class Manager:
         phone.send_text("\n".join(lines))
         return True
 
+    def _try_publish(self) -> None:
+        """The cycle's own publish step; if the every-minute pass is mid-upload, that pass carries on
+        and production goes ahead (it used to crash the whole cycle with CycleBusy)."""
+        try:
+            self._publish_steps(wait_s=120)
+        except CycleBusy:
+            note = "📤 uploads are running in the every-minute pass — production continues"
+            if note not in self.report:
+                self.report.append(note)
+
     def _publish_steps(self, wait_s: float = 0) -> None:
         """Your taps → uploads, veto windows that ran out → uploads, and finished items → your phone.
         Runs under the "publish" lock."""
@@ -524,6 +558,38 @@ class Manager:
     def _has(self, status: VideoStatus) -> bool:
         with db.session(self.s.db_path) as ses:
             return bool(db.videos_with_status(ses, status))
+
+    def _events_count(self) -> int:
+        with db.session(self.s.db_path) as ses:
+            return ses.exec(select(func.count()).select_from(db.VideoEvent)).one()
+
+    def run_while_busy(
+        self, pause_s: float = BUSY_PAUSE_S, max_cycles: int = BUSY_MAX_CYCLES, sleep=time.sleep
+    ):
+        """One cycle, then — while videos are still being made — the next one after a short pause instead of
+        waiting for the 30-minute timer. Writing, voicing and rendering each take a cycle, so the old fixed
+        wait left the Mac idle for ~30 min between the steps of every video. Stops (and the timer takes
+        over again) once nothing is in the line, or after two cycles in a row that moved no video (e.g. a
+        voice that keeps failing), so a stuck item can't spin the Mac. Yields each cycle's report."""
+        from src.agents.planning import in_making
+
+        idle = 0
+        for n in range(max_cycles):
+            before = self._events_count()
+            try:
+                report = self.cycle()
+            except CycleBusy:
+                if n == 0:
+                    raise
+                return  # someone else (the portal's Run button) is running a cycle: leave it to them
+            yield report
+            moved = self._events_count() > before
+            idle = 0 if moved else idle + 1
+            if idle >= 2 or (not moved and not in_making(self.s)):
+                return
+            if n + 1 < max_cycles:
+                log.info("videos still in the line — next cycle in %ds", pause_s)
+                sleep(pause_s)
 
     def run_forever(self, every_minutes: float) -> None:
         while True:

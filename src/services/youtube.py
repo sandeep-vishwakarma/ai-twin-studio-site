@@ -208,6 +208,48 @@ class YouTubePublisher:
             raise YouTubeConfigError(f"{self.account} has no YouTube channel yet — create one first")
         return items[0]
 
+    def stats(self) -> dict:
+        """Your channel's public numbers: {id, title, subscribers, hidden, views, videos}. 1 unit."""
+        items = self.yt.channels().list(part="snippet,statistics", mine=True).execute().get("items", [])
+        if not items:
+            raise YouTubeConfigError(f"{self.account} has no YouTube channel yet — create one first")
+        st = items[0].get("statistics", {})
+        return {
+            "id": items[0]["id"],
+            "title": items[0].get("snippet", {}).get("title", ""),
+            "subscribers": int(st.get("subscriberCount", 0) or 0),
+            "hidden": bool(st.get("hiddenSubscriberCount")),
+            "views": int(st.get("viewCount", 0) or 0),
+            "videos": int(st.get("videoCount", 0) or 0),
+        }
+
+    def subscriber_list(self, max_pages: int = 4) -> tuple[list[dict], int, int]:
+        """People subscribed to your channel — YouTube only lists those whose subscriptions are public.
+        Returns (people, how many YouTube says it can list, API calls made). 1 unit per page of 50."""
+        people: list[dict] = []
+        total, token, calls = 0, None, 0
+        while calls < max_pages:
+            resp = (
+                self.yt.subscriptions()
+                .list(part="subscriberSnippet", mySubscribers=True, maxResults=50, pageToken=token)
+                .execute()
+            )
+            calls += 1
+            total = int(resp.get("pageInfo", {}).get("totalResults", 0) or 0)
+            for it in resp.get("items", []):
+                sn = it.get("subscriberSnippet", {})
+                thumbs = sn.get("thumbnails", {})
+                people.append({
+                    "channel_id": sn.get("channelId", ""),
+                    "name": sn.get("title", ""),
+                    "about": (sn.get("description") or "")[:160],
+                    "avatar": (thumbs.get("default") or thumbs.get("medium") or {}).get("url", ""),
+                })  # fmt: skip
+            token = resp.get("nextPageToken")
+            if not token:
+                break
+        return people, total, calls
+
     def upload(
         self,
         path: Path,
@@ -265,6 +307,31 @@ class YouTubePublisher:
         }
         self.yt.videos().update(part="snippet", body=body).execute()
         return True
+
+    def create_playlist(self, title: str, description: str = "", privacy: str = "public") -> str:
+        """A new playlist on this channel (50 units)."""
+        body = {
+            "snippet": {"title": title[:150], "description": description[:5000]},
+            "status": {"privacyStatus": privacy},
+        }
+        return self.yt.playlists().insert(part="snippet,status", body=body).execute()["id"]
+
+    def add_to_playlist(self, playlist_id: str, video_id: str) -> None:
+        """Append a video to a playlist (50 units)."""
+        body = {
+            "snippet": {
+                "playlistId": playlist_id,
+                "resourceId": {"kind": "youtube#video", "videoId": video_id},
+            }
+        }
+        self.yt.playlistItems().insert(part="snippet", body=body).execute()
+
+    def comment(self, video_id: str, text: str) -> str:
+        """A top-level comment from the channel itself (50 units). Pinning isn't possible through the API."""
+        body = {
+            "snippet": {"videoId": video_id, "topLevelComment": {"snippet": {"textOriginal": text[:10000]}}}
+        }
+        return self.yt.commentThreads().insert(part="snippet", body=body).execute()["id"]
 
     def set_thumbnail(self, video_id: str, image: Path) -> None:
         from googleapiclient.http import MediaFileUpload

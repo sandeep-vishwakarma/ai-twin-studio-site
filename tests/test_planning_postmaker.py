@@ -268,3 +268,19 @@ def test_apply_rewrites_short_and_long():
         ]
     }
     assert apply_rewrites(long, "long", {2: "C"})["chapters"][1]["segments"][1]["narration"] == "C"
+
+
+def test_long_chapters_are_kept_under_the_runtime_limit(make_ctx, settings):
+    """Live case: #134 wrote chapters that added up to 1104 s (> 960 s) and failed after an hour."""
+    from src.planner.guardrails import RUNTIME_S, estimate_seconds
+
+    vid = planned(settings, "long", make_plan("long", chapters=8))
+    wordy = ChapterNarration(sentences=make_narration(n_sentences=40).sentences)  # far over budget
+    llm = FakeLLM(ChapterNarration=[wordy] * 60)
+    PostMakerAgent(make_ctx(llm=llm)).run()
+    with db.session(settings.db_path) as ses:
+        v = ses.get(db.Video, vid)
+        assert v.status == VideoStatus.scripted, v.error
+        script = LongScript.model_validate(v.script)
+    total = sum(estimate_seconds(s.narration) for s in script.flatten().segments)
+    assert RUNTIME_S["long"][0] <= total <= RUNTIME_S["long"][1]

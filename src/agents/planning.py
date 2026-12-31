@@ -56,15 +56,66 @@ def check_plan(plan: ContentPlan, fmt: str) -> list[str]:
     return problems
 
 
+ROTATION_KEY = "planning_rotation_last"  # the channel whose batch was planned last
+MAKING = (db.VideoStatus.planned, db.VideoStatus.scripted, db.VideoStatus.verified, db.VideoStatus.voiced)
+
+
+# A video that hasn't moved a step for this long is stuck (e.g. a stock site's rate limit postponing its
+# render cycle after cycle). It keeps being retried, but it no longer holds up the other channels (#173).
+STALLED_AFTER = timedelta(hours=3)
+
+
+def _making_where():
+    return (
+        col(db.Video.status).in_(MAKING),
+        ~((db.Video.format == "community") & (db.Video.status == db.VideoStatus.verified)),
+    )
+
+
+def in_making(settings) -> int:
+    """Videos still being made (not yet rendered) that are still moving. Verified community posts are
+    done: they only wait for you to post them. Stalled ones (see `stalled`) don't count."""
+    cutoff = db.utcnow() - STALLED_AFTER
+    with db.session(settings.db_path) as ses:
+        return ses.exec(
+            select(func.count()).where(*_making_where(), col(db.Video.updated_at) >= cutoff)
+        ).one()
+
+
+def stalled(settings) -> list[int]:
+    """Ids of videos still being made that haven't moved a step in STALLED_AFTER."""
+    cutoff = db.utcnow() - STALLED_AFTER
+    with db.session(settings.db_path) as ses:
+        return list(
+            ses.exec(select(db.Video.id).where(*_making_where(), col(db.Video.updated_at) < cutoff)).all()
+        )
+
+
+def needed(settings, fmt: str, ch: Channel) -> int:
+    """New items to plan: what's left of this period's quota, but only while the channel's line holds
+    less than one period's worth of unfinished items — finish what's in the line before planning more."""
+    quota, days = channels.quotas(ch)[fmt]
+    with db.session(settings.db_path) as ses:
+        made = db.count_videos_since(ses, fmt, db.quota_since(days), ch.slug)
+        waiting = db.count_unfinished(ses, fmt, ch.slug)
+    return max(0, min(quota - made, quota - waiting))
+
+
+def room_for_new(settings) -> bool:
+    """Does any enabled channel need new items? (If not, hunting for new topics can wait.)"""
+    return any(
+        needed(settings, fmt, ch) > 0
+        for ch in channels.all_channels(settings)
+        if ch.enabled
+        for fmt in ("short", "long", "community")
+    )
+
+
 class PlanningAgent(Agent):
     name = "planning"
 
     def needed(self, fmt: str, ch: Channel) -> int:
-        quota, days = channels.quotas(ch)[fmt]
-        with db.session(self.s.db_path) as ses:
-            return max(
-                0, quota - db.count_videos_since(ses, fmt, db.utcnow() - timedelta(days=days), ch.slug)
-            )
+        return needed(self.s, fmt, ch)
 
     def plan_topic(self, topic: db.Topic, ch: Channel) -> ContentPlan:
         """Plan, check the plan's shape, and send problems back (up to two fixes)."""
@@ -135,42 +186,74 @@ class PlanningAgent(Agent):
         return out
 
     def run(self) -> AgentResult:
-        planned, notes = [], []
+        """Channel rotation: while any video is still being made, nothing new is planned; once the line
+        is clear, the next channel in priority order gets its batch (its own quotas), and the channel
+        after it waits until that batch is made (rendered — uploads then follow their own spacing)."""
+        making = in_making(self.s)
+        stuck = stalled(self.s)
+        stuck_note = (
+            [f"stuck for {STALLED_AFTER.seconds // 3600}h+: " + ", ".join(f"#{i}" for i in stuck)
+             + " — still retried each cycle, but no longer holding up the other channels"]
+            if stuck else []
+        )  # fmt: skip
+        if making:
+            return AgentResult(
+                summary=f"rotation: {making} video(s) still being made — the next channel is planned after them",
+                notes=stuck_note,
+            )
+        planned, notes = [], list(stuck_note)
         sched = scheduler.build(self.s)  # your priority order × the Mac's capacity today
         notes += [f"[{name}] {why}" for name, why in sched.skipped]
-        for ch in scheduler.ordered(self.s):
-            tag = f"[{ch.name}]"
-            if ch.content_type == "story":  # serial chapters instead of trend topics
-                n = min(self.needed("short", ch), sched.plan.get(ch.slug, {}).get("short", 0))
-                planned += self.plan_story(ch, n, notes)
-                continue
-            for fmt in ("short", "long", "community"):
-                n = min(self.needed(fmt, ch), sched.plan.get(ch.slug, {}).get(fmt, 0))
-                if not n:
-                    continue
+        order = scheduler.ordered(self.s)
+        with db.session(self.s.db_path) as ses:
+            last = db.kv_get(ses, ROTATION_KEY)
+        slugs = [c.slug for c in order]
+        if last in slugs:  # start with the channel after the one planned last time
+            k = slugs.index(last) + 1
+            order = order[k:] + order[:k]
+        for ch in order:
+            batch = self._plan_channel(ch, sched, notes)
+            if batch:
+                planned += batch
                 with db.session(self.s.db_path) as ses:
-                    ideas = db.best_ideas(ses, fmt, n, ch.slug)
-                if len(ideas) < n:
-                    notes.append(
-                        f"{tag} library has only {len(ideas)}/{n} {fmt} ideas — Identification will refill it"
-                    )
-                for topic in ideas:
-                    try:
-                        plan = self.plan_topic(topic, ch)
-                    except (PlanError, LLMError) as e:
-                        notes.append(f"{tag} could not plan “{topic.title}”: {e}")
-                        continue
-                    with db.session(self.s.db_path) as ses:
-                        video = db.create_video(ses, topic.id, fmt, plan.model_dump(), ch.language, ch.slug)
-                        t = ses.get(db.Topic, topic.id)
-                        t.status = db.TopicStatus.planned
-                        ses.add(t)
-                    (self.ctx.item_dir(video.id) / "plan.json").write_text(
-                        json.dumps(plan.model_dump(), indent=2)
-                    )
-                    planned.append(f"{tag} {fmt} #{video.id}: {plan.working_title}")
+                    db.kv_set(ses, ROTATION_KEY, ch.slug)
+                break
         return AgentResult(
             summary=f"planned {len(planned)} item(s)" + ("".join(f"\n  • {p}" for p in planned)),
             produced=len(planned),
             notes=notes,
         )
+
+    def _plan_channel(self, ch: Channel, sched, notes: list[str]) -> list[str]:
+        """One channel's batch: what its quotas still need. Returns what was planned."""
+        planned: list[str] = []
+        tag = f"[{ch.name}]"
+        if ch.content_type == "story":  # serial chapters instead of trend topics
+            n = min(self.needed("short", ch), sched.plan.get(ch.slug, {}).get("short", 0))
+            return self.plan_story(ch, n, notes)
+        for fmt in ("short", "long", "community"):
+            n = min(self.needed(fmt, ch), sched.plan.get(ch.slug, {}).get(fmt, 0))
+            if not n:
+                continue
+            with db.session(self.s.db_path) as ses:
+                ideas = db.best_ideas(ses, fmt, n, ch.slug)
+            if len(ideas) < n:
+                notes.append(
+                    f"{tag} library has only {len(ideas)}/{n} {fmt} ideas — Identification will refill it"
+                )
+            for topic in ideas:
+                try:
+                    plan = self.plan_topic(topic, ch)
+                except (PlanError, LLMError) as e:
+                    notes.append(f"{tag} could not plan “{topic.title}”: {e}")
+                    continue
+                with db.session(self.s.db_path) as ses:
+                    video = db.create_video(ses, topic.id, fmt, plan.model_dump(), ch.language, ch.slug)
+                    t = ses.get(db.Topic, topic.id)
+                    t.status = db.TopicStatus.planned
+                    ses.add(t)
+                (self.ctx.item_dir(video.id) / "plan.json").write_text(
+                    json.dumps(plan.model_dump(), indent=2)
+                )
+                planned.append(f"{tag} {fmt} #{video.id}: {plan.working_title}")
+        return planned

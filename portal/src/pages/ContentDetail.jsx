@@ -7,15 +7,16 @@ import { EventList } from "./Dashboard.jsx";
 import { clock, fromNow, ProductionCard } from "../components/production.jsx";
 import { ReasonChips, RejectButton } from "../components/reject.jsx";
 import { ChannelBadge, ChannelPicker, useChannels } from "../components/channels.jsx";
+import { BackLink } from "../components/nav.jsx";
 
 export default function ContentDetail() {
   const { id } = useParams();
   const q = useApi(`/content/${id}`);
   return (
     <div className="space-y-6">
-      <Link to="/content" className="inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-800">
+      <BackLink to="/content" className="inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-800">
         <ArrowLeft className="h-4 w-4" /> All content
-      </Link>
+      </BackLink>
       <Loading q={q}>{(v) => <Detail v={v} />}</Loading>
     </div>
   );

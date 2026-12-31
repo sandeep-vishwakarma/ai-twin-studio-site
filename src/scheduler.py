@@ -11,7 +11,6 @@ you rank it higher. A boosted channel (`boost_until` in the future) is treated a
 """
 
 from dataclasses import dataclass, field
-from datetime import timedelta
 
 from sqlmodel import col, func, select
 
@@ -87,9 +86,9 @@ def build(s: Settings) -> Schedule:
     with db.session(s.db_path) as ses:
         for ch in chans:
             for fmt, (_, days) in channels.quotas(ch).items():
-                made[(ch.slug, fmt)] = db.count_videos_since(ses, fmt, now - timedelta(days=days), ch.slug)
+                made[(ch.slug, fmt)] = db.count_videos_since(ses, fmt, db.quota_since(days, now), ch.slug)
             sched.used_min += sum(
-                db.count_videos_since(ses, f, now - timedelta(days=1), ch.slug) * cost(ch, f)
+                db.count_videos_since(ses, f, db.quota_since(1, now), ch.slug) * cost(ch, f)
                 for f in ("short", "long", "community")
             )
 

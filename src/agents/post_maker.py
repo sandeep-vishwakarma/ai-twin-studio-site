@@ -14,21 +14,24 @@ deterministic guardrails; on violations the LLM gets the list and another attemp
 import json
 import logging
 import re
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from src import channels, db, desks, learning, progress, research, stories
+from src import channels, db, desks, learning, progress, research, stories, thumbnails
 from src.agents.base import Agent, AgentResult
 from src.agents.thumbnail import render_thumbnail
+from src.audio.fx import VoiceFx
 from src.audio.voice import VoiceQAError, voice_script
 from src.db import Channel, VideoStatus
 from src.languages import LANGS, max_wer
 from src.llm import LLMError
 from src.media import MediaError
 from src.planner.guardrails import (
+    RUNTIME_S,
     WORDS_PER_SECOND,
     check_community,
     check_script,
@@ -50,12 +53,68 @@ from src.planner.schema import (
     VideoScript,
 )
 from src.planner.segmenter import pack, speakable
+from src.render import talking
 from src.render.compose import SIZES, grab_frame, music_track, render_video, segment_durations
 from src.render.presenter import load as load_presenter
 from src.render.slides import slide_clip
-from src.services.stock import StockError
+from src.services.stock import PLACEHOLDERS, StockError, clip_query
 
 log = logging.getLogger(__name__)
+TRIM_OVER_FRACTION = 0.25  # a long script up to 25% over the limit is trimmed instead of failing
+LONG_WRITE_CAP_S = 900  # chapters are written to fit under this, leaving room below the 960s limit
+
+
+class ChapterMark(BaseModel):
+    label: str = Field(description="the chapter's name for the screen: 2–5 simple words, no numbering")
+    recap: str = Field(description="the chapter's main takeaway in one short sentence (at most 12 words)")
+
+
+class Storyline(BaseModel):
+    chapters: list[ChapterMark]
+
+
+SYSTEM_STORYLINE = """You label the chapters of a YouTube explainer so viewers can follow the story. For every
+chapter give a short on-screen name (2–5 simple words a viewer understands at a glance — not a literal
+translation, no brackets, no "Chapter 1") and its main takeaway in one short sentence. Use only what the
+chapter says; no digits, names or claims it doesn't contain."""
+
+
+class ScreenHook(BaseModel):
+    text: str = Field(description="the on-screen hook title in the video's language, at most 7 words")
+
+
+SYSTEM_SCREEN_HOOK = """You write the hook title shown on screen in the first seconds of a YouTube video, in
+the language asked for. Keep the meaning of the given title, make it short and clear (at most 7 words,
+no hashtags, no emoji, no quotes, no clickbait words like "shocking"), natural everyday wording — not a
+word-by-word translation. English brand, product and country names may stay as people say them."""
+
+
+def trim_to_runtime(chapters: list[Chapter], max_s: float, twin: bool = False) -> int:
+    """A finished long script that runs a little over `max_s` (#134 at 968s, #138 at 973s) loses the
+    closing segment(s) of its longest middle chapter(s) instead of failing after an hour of writing.
+    The first chapter (hook) and the last one (call to action) are never touched; with the presenter
+    on, segments go in pairs so avatar/b-roll keep alternating. Returns how many segments were dropped
+    (0 when nothing needed trimming or the overshoot is too big to trim)."""
+
+    def total() -> float:
+        return sum(estimate_seconds(s.narration) for c in chapters for s in c.segments)
+
+    if total() <= max_s or total() > max_s * (1 + TRIM_OVER_FRACTION):
+        return 0
+    step = 2 if twin else 1
+    dropped = 0
+    while total() > max_s:
+        middle = [c for c in chapters[1:-1] if len(c.segments) >= step + 2]
+        if not middle:
+            break
+        longest = max(middle, key=lambda c: sum(estimate_seconds(s.narration) for s in c.segments))
+        del longest.segments[-step:]
+        dropped += step
+    return dropped
+
+
+STOCK_WORKERS = 3  # stock clips searched + downloaded at the same time
+SPLIT_SHOT_OVER_S = 4.5  # stock shots longer than this get two different clips (faster visual pace)
 
 FIX_ATTEMPTS = 2
 LONG_TARGET_S, LONG_MIN_S = 600, 480  # long videos: aim for 10 min, never under 8 (mid-roll ads need 8+)
@@ -154,7 +213,9 @@ class Rephrased(BaseModel):
 SYSTEM_REPHRASE = """You fix voice-over lines that a text-to-speech voice keeps mispronouncing. Rewrite the line
 so it is easy to say and to hear: write squashed names as separate words or describe them ("the free site
 Have I Been Pwned"), spell out symbols and numbers as words, avoid acronyms and rare brand names where a
-plain description works, keep it one sentence of similar length and the same meaning. {style}"""
+plain description works, keep it one sentence of similar length and the same meaning. Never read code, JSON,
+URLs, file names or settings keys aloud — say in plain words what to do with them ("put your key in the
+request header"). {style}"""
 
 
 def spoken_form(text: str) -> str:
@@ -169,6 +230,61 @@ def spoken_form(text: str) -> str:
     text = re.sub(r"\b[A-Za-z]*[a-z][A-Z][A-Za-z]*\b", split, text)
     text = text.replace("&", " and ").replace("%", " percent")
     return " ".join(text.split())
+
+
+# English letters as Hindi speakers say them: "SIP" → "एसआईपी", read letter by letter
+HI_LETTERS = dict(
+    zip(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        [
+            "ए",
+            "बी",
+            "सी",
+            "डी",
+            "ई",
+            "एफ",
+            "जी",
+            "एच",
+            "आई",
+            "जे",
+            "के",
+            "एल",
+            "एम",
+            "एन",
+            "ओ",
+            "पी",
+            "क्यू",
+            "आर",
+            "एस",
+            "टी",
+            "यू",
+            "वी",
+            "डब्ल्यू",
+            "एक्स",
+            "वाई",
+            "ज़ेड",
+        ],
+        strict=True,
+    )
+)
+HI_WORD_ACRONYMS = {"NASA": "नासा", "ISRO": "इसरो", "SEBI": "सेबी", "NABARD": "नाबार्ड", "AIIMS": "एम्स"}
+
+
+def hindi_acronyms(text: str) -> str:
+    """Acronyms the Hindi voice stumbles over, in the form it reads cleanly: Latin capitals
+    ("SIP", "UPI") spelt out in Devanagari letter names, and dotted Devanagari ones ("एस.आई.पी.")
+    without the dots, which the voice took as sentence ends. Whole-word acronyms (NASA) say the word."""
+
+    def latin(m: re.Match) -> str:
+        word = m.group(0)
+        return HI_WORD_ACRONYMS.get(word) or "".join(HI_LETTERS[c] for c in word)
+
+    text = re.sub(r"(?<![A-Za-z])[A-Z]{2,6}(?![A-Za-z])", latin, text)
+    return re.sub(
+        r"(?<![\u0900-\u097F])((?:[\u0900-\u097F]{1,4}\.){2,}[\u0900-\u097F]{0,4})",
+        lambda m: m.group(1).replace(".", ""),
+        text,
+    )
 
 
 def add_intro(script: dict, fmt: str, intro: str) -> dict | None:
@@ -228,8 +344,17 @@ def apply_rewrites(script: dict, fmt: str, rewritten: dict[int, str]) -> dict:
     return script
 
 
+def shot_kind(credits: list[dict]) -> str:
+    """What the shots are, for the status note."""
+    if credits and all(str(c.get("id", "")).startswith("anim:") for c in credits):
+        return "animated scenes"
+    return "stock shots"
+
+
 def chapter_title(raw: str) -> str:
-    """'Chapter 3: Setting it up (60 seconds)' → 'Setting it up' (YouTube chapter labels stay clean)."""
+    """'Chapter 3: Setting it up (60 seconds)' → 'Setting it up' (YouTube chapter labels stay clean).
+    Template leftovers the model copies from the prompt ('{time_stamp} - Introduction') are dropped too."""
+    raw = re.sub(r"^[\s\-–:|]+", "", re.sub(r"\{[^{}]*\}", "", raw)) or raw
     pattern = r"^(chapter\s*\d+\s*[:.\-–]\s*)|\s*\(\d+\s*(sec|secs|seconds|min|mins|minutes)\)\s*$"
     return re.sub(pattern, "", raw, flags=re.IGNORECASE).strip() or raw
 
@@ -243,11 +368,13 @@ def _shot_problems(shots: Shots, expected: int) -> list[str]:
     empty = [
         i
         for i, s in enumerate(shots.shots, start=1)
-        if not s.stock_query.strip() or (s.scene.kind == "clip" and not s.visual_prompt.strip())
+        if s.stock_query.strip().lower() in PLACEHOLDERS
+        or not s.stock_query.strip()
+        or (s.scene.kind == "clip" and not s.visual_prompt.strip())
     ]
     if empty:
         problems.append(
-            f"shots {empty} are missing stock_query (needed even for slides) or a clip's visual_prompt — fill them"
+            f"shots {empty} are missing stock_query (a real one, needed even for slides — never N/A or none) or a clip's visual_prompt — fill them"
         )
     for i, s in enumerate(shots.shots, start=1):  # same hard safety rules as the narration
         problems += [
@@ -304,6 +431,19 @@ def _latin_names(text: str) -> set[str]:
     """Product, brand and app names written in Latin script ("UPI", "Nexon", "QC1"): the Hindi editor
     must keep them."""
     return {w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9]+", text)}
+
+
+_MONTHS_HI = ("जनवरी", "फ़रवरी", "मार्च", "अप्रैल", "मई", "जून", "जुलाई", "अगस्त", "सितंबर", "अक्टूबर",
+              "नवंबर", "दिसंबर")  # fmt: skip
+
+
+def _card_date(language: str) -> str:
+    """Today's date for article cards ("30 दिसंबर 2026" / "30 Dec 2026")."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    d = datetime.now(ZoneInfo("Asia/Kolkata"))
+    return f"{d.day} {_MONTHS_HI[d.month - 1]} {d.year}" if language == "hi" else d.strftime("%-d %b %Y")
 
 
 class PostMakerAgent(Agent):
@@ -388,8 +528,18 @@ class PostMakerAgent(Agent):
         facts = research.brief_block(self._facts) if self._facts is not None else ""
         return (
             f"Title: {plan.working_title}\nHook: {plan.hook}\nAngle: {plan.angle}\n"
-            f"Key points:\n{points}\nCall to action: {plan.call_to_action}{facts}"
+            f"Key points:\n{points}\nCall to action: {self._cta(plan)}{facts}"
         )
+
+    def _cta(self, plan: ContentPlan) -> str:
+        """The channel's own subscribe line (set per channel) beats the planner's generic one."""
+        ch = getattr(self, "channel", None)
+        own = (getattr(ch, "cta", "") or "").strip()
+        if not own:
+            return plan.call_to_action
+        series = (getattr(ch, "series_name", "") or "").strip()
+        extra = f" (our running series: {series})" if series else ""
+        return f"{own}{extra} — say it in your own words, in one short sentence, naming the channel"
 
     def _number_problems(self, texts: list[str], what: str = "sentence") -> list[str]:
         """Numbers the verified facts don't back (empty when research is off)."""
@@ -553,11 +703,10 @@ class PostMakerAgent(Agent):
         # what is said around each b_roll line (its real neighbours, also in presenter videos)
         where = [j for j, k in enumerate(kinds) if k == "b_roll"]
         said = [" ".join(chunks[max(0, j - 1) : j + 2]) for j in where]
-        scenes = iter(
-            desks.plan_scenes(
-                broll, [s.scene for s in shots], desks.desk_for(self.channel), self._design_slide, said
-            )
+        planned = desks.plan_scenes(
+            broll, [s.scene for s in shots], desks.desk_for(self.channel), self._design_slide, said
         )
+        scenes = iter(self._source_scenes(broll, planned, said))
         it = iter(shots)
         segs = []
         for chunk, kind in zip(chunks, kinds, strict=True):
@@ -575,6 +724,54 @@ class PostMakerAgent(Agent):
                 )
             )
         return segs
+
+    def _source_scenes(self, lines: list[str], scenes: list, said: list[str]) -> list:
+        """Lines that state a researched fact may show where it comes from: a screenshot of the official
+        page (government / Wikipedia) with the fact highlighted, or — for news sites, whose pages we never
+        show — our own article card with the site named as the source. One per Short, one per chapter
+        (four per long video)."""
+        facts = getattr(self, "_facts", None)
+        if not facts or desks.desk_for(self.channel) is None or not scenes or None in scenes:
+            return scenes
+        fmt = getattr(self, "_format", "short")
+        left = desks.SOURCE_LIMIT.get(fmt, 1) - getattr(self, "_sources_placed", 0)
+        out = list(scenes)
+        for i, fact in desks.source_spots(lines, out, facts, min(left, 1)):
+            made = self._design_slide("article", said[i])
+            if made is None:
+                continue
+            url = fact.get("url", "")
+            page = desks.official(url)
+            card = made.model_copy(
+                update={
+                    "kind": "page" if page else "article",
+                    "label": desks.source_label(url, fact.get("site", "")),
+                    "source_url": url if page else "",
+                }
+            )
+            card = desks.tidy(card, said[i])
+            if card.kind in desks.SOURCE_KINDS:
+                out[i] = card
+                self._sources_placed = getattr(self, "_sources_placed", 0) + 1
+        return out
+
+    def _page_shot(self, video, folder: Path, k: int, seg: dict, portrait: bool, theme: dict) -> dict:
+        """The official page with the line's fact highlighted; our article card when it can't be shot."""
+        from src.render.webshot import WebshotError, capture
+
+        scene = dict(seg["scene"])
+        try:
+            data = json.loads(Path(video.artifacts.get("research", "")).read_text())
+            facts = [f for f in data.get("facts", []) if f.get("url") == scene.get("source_url")]
+            fact = research.backing_fact(seg.get("narration", ""), facts) or (facts[0] if facts else None)
+            needles = research.fact_needles(fact) if fact else []
+            png = capture(scene["source_url"], folder / "slides" / f"page_{k:03d}.png", needles, portrait,
+                          theme.get("accent", "#FFD400"))  # fmt: skip
+            return scene | {"shot": str(png)}
+        except (WebshotError, OSError, ValueError, KeyError) as e:
+            log.info("#%s: page screenshot of %s not used (%s) — article card instead", video.id,
+                     scene.get("source_url"), e)  # fmt: skip
+            return scene | {"kind": "article"}
 
     def _design_slide(self, kind: str, said: str) -> Scene | None:
         """One focused call per slide: the slide designer gets the kind, an example of its shape and
@@ -728,7 +925,9 @@ class PostMakerAgent(Agent):
         """Chapter by chapter: small local models write better in short pieces. Each finished chapter
         is saved to chapters_partial.json, so a retry resumes instead of rewriting everything."""
         n_ch = max(len(plan.chapters), 1)
-        words = round(max(plan.target_seconds, LONG_TARGET_S) / n_ch * WORDS_PER_SECOND)
+        words = round(
+            min(max(plan.target_seconds, LONG_TARGET_S), LONG_WRITE_CAP_S) / n_ch * WORDS_PER_SECOND
+        )
         min_words = max(round(words * 0.8), -(-LONG_MIN_S * WORDS_PER_SECOND // n_ch))  # chapters must add up
         partial = folder / "chapters_partial.json" if folder else None
         chapters: list[Chapter] = []
@@ -753,13 +952,24 @@ class PostMakerAgent(Agent):
                 f"writing chapter {n}/{len(plan.chapters)}: {title}",
             )
             done = "\n".join(f"{i}. {c.title}" for i, c in enumerate(chapters, start=1)) or "(none yet)"
+            # Keep the whole video under the cap: later chapters get what the earlier ones left over
+            # (#134 came out at 1104s and failed after an hour of writing).
+            written_s = sum(estimate_seconds(s.narration) for c in chapters for s in c.segments)
+            room = (LONG_WRITE_CAP_S - written_s) / (len(plan.chapters) - n + 1) * WORDS_PER_SECOND
+            hi_words = round(max(min_words, min(max(words * 1.4, min_words * 1.3), room)))
+            ask_words = min(words, hi_words)
             prompt = (
                 f"We are writing the voice-over of an 8–15 minute YouTube video.\n\n{self._brief(plan)}\n\n"
                 f"Chapters already written:\n{done}\n\n"
-                f"Now write chapter {n} of {len(plan.chapters)}: “{title}” — about {words} words "
-                f"({max(4, words // 13)} sentences)."
+                f"Now write chapter {n} of {len(plan.chapters)}: “{title}” — about {ask_words} words "
+                f"({max(4, ask_words // 13)} sentences)."
                 + (" Open with the hook." if n == 1 else " Continue naturally; don't re-introduce the video.")
-                + (" End with the call to action." if n == len(plan.chapters) else "")
+                + (
+                    " End with the call to action."
+                    if n == len(plan.chapters)
+                    else f" End with one short sentence that makes the viewer curious about the next chapter, "
+                    f"“{chapter_title(plan.chapters[n])}”, without giving it away."
+                )
                 + self._learned
             )
             part = self._write(
@@ -771,14 +981,12 @@ class PostMakerAgent(Agent):
             chapter_sentences = self._fit_length(
                 self._fact_pass(part.sentences, f"{self._brief(plan)}\nChapter: {title}"),
                 round(min_words),
-                round(max(words * 1.4, min_words * 1.3)),
+                hi_words,
                 f"{self._brief(plan)}\nChapter: {title}",
                 rounds=6,  # chapters need ~200 words; small models add a few sentences per round
             )
             chapter_sentences = mend_lines(
-                self._polish(
-                    mend_lines(chapter_sentences), round(min_words), round(max(words * 1.4, min_words * 1.3))
-                )
+                self._polish(mend_lines(chapter_sentences), round(min_words), hi_words)
             )
             segs = self._segments(
                 chapter_sentences, f"{plan.working_title} — {title}", first_index=n_segments
@@ -803,6 +1011,14 @@ class PostMakerAgent(Agent):
             hashtags=[],
             chapters=chapters,
         )
+        if trimmed := trim_to_runtime(script.chapters, RUNTIME_S["long"][1], twin=self.twin):
+            log.info(
+                "long script was a little over %ss: dropped %d closing line(s)", RUNTIME_S["long"][1], trimmed
+            )
+            if partial:
+                partial.write_text(
+                    json.dumps([c.model_dump() for c in chapters], ensure_ascii=False, indent=2)
+                )
         if problems := check_script(script.flatten(), "long", self.twin):
             raise ScriptError("long script fails guardrails: " + "; ".join(problems))
         return script
@@ -841,6 +1057,10 @@ class PostMakerAgent(Agent):
                     series, video.artifacts.get("chapter", series.chapters_done + 1)
                 )
         self._facts = None
+        self._format, self._sources_placed = (
+            video.format,
+            0,
+        )  # on-screen sources per video (desks.SOURCE_LIMIT)
         if (
             self.channel.content_type != "story"
             and video.format in ("short", "long")
@@ -881,6 +1101,16 @@ class PostMakerAgent(Agent):
                 script=script.model_dump(),
                 artifacts={"script": str(path), **artifacts},
             )
+
+    def _voice(self, video: db.Video) -> None:
+        """Voice in a short-lived worker process (its MLX voice models' memory is freed when it exits),
+        or here when switched off (tests inject fake voices)."""
+        if self.s.voice_in_subprocess:
+            from src.agents.voice_worker import voice_in_process
+
+            voice_in_process(video.id)
+        else:
+            self.voice(video)
 
     def voice(self, video: db.Video) -> None:
         ch = channels.of_video(self.s, video)
@@ -923,6 +1153,7 @@ class PostMakerAgent(Agent):
                 self.ctx.item_dir(video.id), "voicing", i, n, f"voicing section {i + 1}/{n} + quality check"
             ),
             rephrase=lambda text, attempt: self._rephrase(text, attempt, ch),
+            fx=VoiceFx.of(ch),
         )
         # Chapter start times for the long-video description (YouTube chapters need 0:00 first).
         if video.format == "long":
@@ -948,7 +1179,9 @@ class PostMakerAgent(Agent):
     def _rephrase(self, text: str, attempt: int, ch: Channel) -> str | None:
         """A new wording for a line that failed voice QA: mechanical fix first, then the LLM."""
         if attempt == 0:
-            return spoken_hindi(spoken_form(text)) if ch.language == "hi" else spoken_form(text)
+            return (
+                hindi_acronyms(spoken_hindi(spoken_form(text))) if ch.language == "hi" else spoken_form(text)
+            )
         try:
             out = self.ctx.llm.structured(
                 SYSTEM_REPHRASE.format(style=channels.writing_style(ch)),
@@ -958,9 +1191,13 @@ class PostMakerAgent(Agent):
             ).sentence  # fmt: skip
         except LLMError:
             return None
+        finally:
+            # the voice models are still loaded in this worker: an ~8 GB LLM left idle beside them for
+            # Ollama's 10 minutes pushed both into swap and slowed every later section
+            self.ctx.llm.unload()
         new = spoken_form(speakable(out))
         if ch.language == "hi":
-            new = spoken_hindi(new)
+            new = hindi_acronyms(spoken_hindi(new))
         n_old, n_new = len(text.split()), len(new.split())
         if check_text(new) or not (n_old * 0.4 <= n_new <= n_old * 1.8 + 3):
             return None
@@ -991,12 +1228,133 @@ class PostMakerAgent(Agent):
         timeline = json.loads((folder / "timeline.json").read_text())
         portrait = video.format == "short"
         ch = channels.of_video(self.s, video)
+        clips = None
         if ch.content_type == "story":
             clips, credits = self._illustrations(video, folder, timeline)
-        else:
-            clips, credits = self._stock_clips(video, folder, timeline, portrait)
+        elif ch.visual_mode == "animation" and video.format == "short":
+            clips, credits = self._animation(video, folder, timeline)
+        story = self._storyline(video) if video.format == "long" and ch.content_type != "story" else None
+        if clips is None:
+            clips, credits = self._stock_clips(video, folder, timeline, portrait, story)
         n_segs = len(timeline["segments"])
-        self._compose(video, folder, timeline, clips, credits, ch, n_segs)
+        self._compose(video, folder, timeline, clips, credits, ch, n_segs, story)
+
+    def _storyline(self, video: db.Video) -> dict | None:
+        """Long videos: on-screen chapter names in the video's language plus a one-line takeaway per
+        chapter (one LLM call; English chapter names when it fails). Kept in artifacts for re-renders."""
+        if (have := (getattr(video, "artifacts", None) or {}).get("storyline")) and have.get("labels"):
+            return have
+        try:
+            chapters = LongScript.model_validate(getattr(video, "script", None)).chapters
+        except ValueError:
+            return None
+        if len(chapters) < 3:
+            return None
+        code = getattr(video, "language", "hi") or "hi"
+        fallback = {"labels": [c.title for c in chapters], "recaps": [], "language": code}
+        listing = "\n\n".join(
+            f"Chapter {i} — {c.title}:\n" + " ".join(x.narration for x in c.segments)
+            for i, c in enumerate(chapters, start=1)
+        )
+        language = "Hindi in Devanagari script (simple spoken Hindi)" if code == "hi" else "English"
+        said = [" ".join(x.narration for x in c.segments) for c in chapters]
+
+        def problems(out: Storyline) -> list[str]:
+            found = []
+            if len(out.chapters) != len(chapters):
+                return [f"give exactly {len(chapters)} chapters, in the same order"]
+            for i, (m, text) in enumerate(zip(out.chapters, said, strict=True), start=1):
+                label = m.label.strip()
+                if not 1 <= len(label.split()) <= 6 or len(label) > 42 or re.search(r"[()\[\]:]", label):
+                    found.append(f"chapter {i}: the name must be 2–5 plain words, no brackets or colons")
+                if len(m.recap.split()) > 14:
+                    found.append(f"chapter {i}: the takeaway must be one sentence of at most 12 words")
+                if code == "hi" and not re.search(r"[\u0900-\u097F]", label + m.recap):
+                    found.append(f"chapter {i}: write it in Hindi (Devanagari)")
+                if not set(re.findall(r"\d+", label + " " + m.recap)) <= set(re.findall(r"\d+", text)):
+                    found.append(f"chapter {i}: no numbers the chapter doesn't say")
+            return found
+
+        messages = [{"role": "user", "content": f"Write everything in {language}.\n\n{listing}"}]
+        try:
+            for _ in range(3):
+                out = self.ctx.llm.structured(SYSTEM_STORYLINE, messages, Storyline)
+                if not (bad := problems(out)):
+                    return {"labels": [m.label.strip().rstrip("।.") for m in out.chapters],
+                            "recaps": [m.recap.strip() for m in out.chapters], "language": code}  # fmt: skip
+                messages += [
+                    {"role": "assistant", "content": out.model_dump_json()},
+                    {"role": "user", "content": "Fix these:\n" + "\n".join(f"- {b}" for b in bad)},
+                ]
+        except LLMError as e:
+            log.warning("#%s: chapter names not made (%s) — English titles on screen", video.id, e)
+        finally:
+            self.ctx.llm.unload()  # free the memory for footage + encode
+        return fallback
+
+    def _screen_hook(self, video: db.Video) -> str:
+        """The hook title shown in the first seconds, in the video's language: Hindi videos get a short
+        Hindi title — an English or over-long title is rewritten (one LLM call, kept in artifacts for
+        re-renders; no hook rather than an English or sentence-long one)."""
+        title = ((getattr(video, "script", None) or {}).get("title") or "").strip()
+        code = getattr(video, "language", "hi") or "hi"
+        hindi = bool(re.search(r"[\u0900-\u097F]", title))
+        if code != "hi" or not title or (hindi and len(title) <= 48):
+            return title
+        if have := (getattr(video, "artifacts", None) or {}).get("screen_hook"):
+            return have
+        allowed = set(re.findall(r"\d+", title))
+
+        def problems(text: str) -> list[str]:
+            found = []
+            if not re.search(r"[\u0900-\u097F]", text):
+                found.append("write it in Hindi (Devanagari script)")
+            if len(text.split()) > 8 or len(text) > 48:
+                found.append("make it shorter: at most 7 words")
+            if not set(re.findall(r"\d+", text)) <= allowed:
+                found.append("no numbers the title doesn't have")
+            if re.search(r"[#\"“”]", text):
+                found.append("no hashtags or quotes")
+            return found
+
+        messages = [{"role": "user", "content": f"Language: Hindi (Devanagari).\nTitle: {title}"}]
+        try:
+            for _ in range(3):
+                text = (
+                    self.ctx.llm.structured(SYSTEM_SCREEN_HOOK, messages, ScreenHook).text.strip().strip("।.")
+                )
+                if not (bad := problems(text)):
+                    return text
+                messages += [
+                    {"role": "assistant", "content": text},
+                    {"role": "user", "content": "Fix this:\n" + "\n".join(f"- {b}" for b in bad)},
+                ]
+        except LLMError as e:
+            log.warning("#%s: Hindi hook not made (%s) — no hook title on screen", video.id, e)
+        finally:
+            self.ctx.llm.unload()  # the lip-sync and the encode need the memory
+        return ""
+
+    def _talking(
+        self, video, folder: Path, timeline: dict, ch: Channel, hook: bool, cta: bool,
+        chapter_starts: list[float], n_segs: int,
+    ) -> "talking.Prepared | None":  # fmt: skip
+        """Your lip-synced face for this video (None when no face recording / lip-sync tools are set up)."""
+        face = talking.load(self.s.data_path / "twin" / "presenter")
+        if face is None:
+            return None
+        spans = talking.windows(video.format, float(timeline["duration"]), hook, cta, chapter_starts)
+        if not spans:
+            return None
+        self.ctx.llm.unload()  # the lip-sync model needs ~12 GB
+        clips = talking.make_clips(
+            face, folder, folder / "voice.wav", spans, talking.shirt_for(ch.slug),
+            on_progress=lambda i, n: progress.write(
+                folder, "rendering", n_segs, n_segs * 2 + 1, f"lip-syncing your face {i}/{n} frames"
+            ),
+        )  # fmt: skip
+        hide = talking.slide_spans(timeline) if video.format == "short" else []
+        return talking.Prepared(clips=clips, accent=ch.accent_color or "#FFD400", handle=ch.handle, hide=hide)
 
     def _illustrations(self, video: db.Video, folder: Path, timeline: dict) -> tuple[list[Path], list[dict]]:
         """Story channels: one cartoon illustration per line, consistent characters and art style."""
@@ -1027,40 +1385,61 @@ class PostMakerAgent(Agent):
         ]
         return clips, credits
 
+    def _animation(
+        self, video: db.Video, folder: Path, timeline: dict
+    ) -> tuple[list[Path] | None, list[dict]]:
+        """3D scenes made for this script (src/render/anim); (None, []) means: use stock footage instead."""
+        from src.render.anim import AnimationError, animate, cloud_writer
+
+        self.ctx.llm.unload()  # Blender needs the memory; scene plans come from a cloud writer only
+        try:
+            return animate(
+                self.s, cloud_writer(self.s), folder, video.id, timeline, segment_durations(timeline),
+                on_progress=lambda i, n, what: progress.write(folder, "rendering", i, n * 2, f"{what} {i + 1}/{n}"),
+            )  # fmt: skip
+        except AnimationError as e:
+            log.warning("video %s: no animation, using stock footage: %s", video.id, e)
+            (folder / "anim_skipped.txt").write_text(str(e))
+            return None, []
+
     def _stock_clips(
-        self, video: db.Video, folder: Path, timeline: dict, portrait: bool
+        self, video: db.Video, folder: Path, timeline: dict, portrait: bool, story: dict | None = None
     ) -> tuple[list[Path], list[dict]]:
         used = self._recently_used_clips()  # every video gets fresh footage
-        clips, credits = [], []
         n_segs = len(timeline["segments"])
         words = self._words(folder)
         ch = channels.of_video(self.s, video)
         desk = desks.desk_for(ch)
-        for k, (seg, seconds) in enumerate(
-            zip(timeline["segments"], segment_durations(timeline), strict=True)
-        ):
-            scene = seg.get("scene") or {}
-            if desk and scene.get("kind", "clip") != "clip":
-                progress.write(folder, "rendering", k, n_segs * 2, f"drawing slide {k + 1}/{n_segs}")
-                theme = {"accent": ch.accent_color or "#FFD400", "bg": desk.bg, "tag": ch.name}
-                out = folder / "slides" / f"slide_{k:03d}.mp4"
-                try:
-                    clips.append(
-                        slide_clip(scene, seconds, SIZES[video.format], theme, words, seg["start"], out)
-                    )
-                    credits.append({"segment": seg["index"], "source": "slide", "kind": scene["kind"]})
-                    continue
-                except (MediaError, OSError) as e:  # a slide that can't be drawn: its stock footage instead
-                    log.warning("slide %s for video %s failed, using footage: %s", k, video.id, e)
-            progress.write(folder, "rendering", k, n_segs * 2, f"finding stock clip {k + 1}/{n_segs}")
-            query = (
-                seg.get("stock_query") or " ".join(seg.get("visual_prompt", "").split()[:3]) or "technology"
-            )
-            clip = self.ctx.stock.find(query, portrait, seconds, used, fallback="technology abstract")
-            used.add(clip.id)
-            clips.append(self.ctx.stock.download(clip))
-            credits.append(
-                {
+        segs = list(zip(timeline["segments"], segment_durations(timeline), strict=True))
+        theme = (
+            {"accent": ch.accent_color or "#FFD400", "bg": desk.bg, "tag": ch.name,
+             "lang": getattr(video, "language", "hi"), "date": _card_date(getattr(video, "language", "hi"))}
+            if desk else {}
+        )  # fmt: skip
+        niche = desks.stock_fallbacks(desk)  # on-topic footage when a line's words find nothing
+        if desk and story:  # the "in this video" map after the intro, the recap near the end
+            segs = self._story_slides(video, ch, timeline, segs, story)
+
+        def draw(k: int, seg: dict, seconds: float) -> Path:
+            out = folder / "slides" / f"slide_{k:03d}.mp4"
+            scene = seg["scene"]
+            if scene.get("kind") == "page":
+                scene = self._page_shot(video, folder, k, seg, portrait, theme)
+            return slide_clip(scene, seconds, SIZES[video.format], theme, words, seg["start"], out)
+
+        # Slides are drawn in the background (Chrome + ffmpeg) while stock footage is searched and
+        # downloaded here; both are independent, so a Short with slides finishes much sooner.
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        slide_jobs = {}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for k, (seg, seconds) in enumerate(segs):
+                if desk and (seg.get("scene") or {}).get("kind", "clip") != "clip":
+                    slide_jobs[k] = pool.submit(draw, k, seg, seconds)
+            picked: dict[int, tuple[Path, dict]] = {}
+
+            def credit(seg: dict, query: str, clip) -> dict:
+                return {
                     "segment": seg["index"],
                     "query": query,
                     "source": clip.source,
@@ -1069,8 +1448,89 @@ class PostMakerAgent(Agent):
                     "author": clip.author,
                     "description": clip.description,
                 }
-            )
+
+            lock = threading.Lock()  # searches and the "used" set are shared; downloads run in parallel
+
+            def stock_for(k: int, seg: dict, seconds: float) -> None:
+                query = clip_query(seg.get("stock_query"), seg.get("visual_prompt", ""))
+                parts = 2 if seconds > SPLIT_SHOT_OVER_S else 1  # a new picture every ~2.5–3.5 s
+                second, q2 = None, ""
+                with lock:  # pick both clips first so no two segments take the same footage
+                    clip = self.ctx.stock.find(query, portrait, seconds / parts, used, fallback=niche)
+                    used.add(clip.id)
+                    if parts == 2:
+                        # the second half: same idea, preferably found through the picture description
+                        q2 = clip_query(None, seg.get("visual_prompt", ""), default=query)
+                        try:
+                            second = self.ctx.stock.find(
+                                q2, portrait, seconds / 2, used, fallback=f"{query}, {niche}"
+                            )
+                        except StockError:  # nothing else found: the first clip covers the whole line
+                            second = None
+                        if second is not None and second.id == clip.id:
+                            second = None
+                        if second is not None:
+                            used.add(second.id)
+                files, creds = [self.ctx.stock.download(clip)], [credit(seg, query, clip)]
+                if second is not None:
+                    files.append(self.ctx.stock.download(second))
+                    creds.append(credit(seg, q2, second))
+                picked[k] = (files[0] if len(files) == 1 else files, creds)
+
+            # Stock search + download was 72% of render time, one clip after another; now a few clips
+            # download at once (well inside Pixabay's 100 requests/minute).
+            wanted = [k for k in range(len(segs)) if k not in slide_jobs]
+            with ThreadPoolExecutor(max_workers=STOCK_WORKERS) as stock_pool:
+                jobs = [stock_pool.submit(stock_for, k, *segs[k]) for k in wanted]
+                try:
+                    for n, job in enumerate(as_completed(jobs), start=1):
+                        job.result()
+                        progress.write(
+                            folder, "rendering", n, n_segs * 2, f"finding stock clip {n}/{len(wanted)}"
+                        )
+                except BaseException:
+                    stock_pool.shutdown(cancel_futures=True)
+                    raise
+            for k, job in slide_jobs.items():
+                seg, seconds = segs[k]
+                progress.write(folder, "rendering", k, n_segs * 2, f"drawing slide {k + 1}/{n_segs}")
+                try:
+                    picked[k] = (
+                        job.result(),
+                        [{"segment": seg["index"], "source": "slide", "kind": seg["scene"]["kind"]}],
+                    )
+                except (MediaError, OSError) as e:  # a slide that can't be drawn: its stock footage instead
+                    log.warning("slide %s for video %s failed, using footage: %s", k, video.id, e)
+                    stock_for(k, seg, seconds)
+        clips = [picked[k][0] for k in range(len(segs))]
+        credits = [c for k in range(len(segs)) for c in picked[k][1]]
         return clips, credits
+
+    def _story_slides(self, video, ch, timeline: dict, segs: list, story: dict) -> list:
+        """Put the chapter map and the recap on the lines picked for them (their own slides win)."""
+        from src.render import storyline as sl
+
+        chapters = LongScript.model_validate(video.script).chapters
+        counts = [len(c.segments) for c in chapters]
+        if sum(counts) != len(segs):
+            return segs
+        durations = [d for _, d in segs]
+        brand = brand_for(ch, video.script) or {}
+        say = sl.words(story.get("language", "hi"))
+        out = [(dict(seg), d) for seg, d in segs]
+        if (i := sl.agenda_index(durations, counts[0], brand.get("intro_index"))) is not None:
+            out[i][0]["scene"] = {"kind": "agenda", "heading": say["agenda"], "items": story["labels"]}
+        last_is_recap = chapters[-1].title == RECAP_TITLE
+        items = sl.recap_items(story.get("recaps") or [], skip_last=last_is_recap)
+        if len(items) >= 3 and (k := sl.recap_index(durations, counts, last_is_recap)) is not None:
+            recap = {"kind": "recap", "heading": say["recap"], "items": items}
+            if durations[k] < sl.RECAP_READ_S and k + 1 < len(out) - 1:
+                out[k + 1][0]["scene"] = recap | {"all": True}  # the whole list stays up a line longer
+            elif durations[k] < sl.RECAP_READ_S and k - 1 > (i if i is not None else 0):
+                out[k][0]["scene"] = recap | {"all": True}
+                k -= 1
+            out[k][0]["scene"] = recap
+        return out
 
     @staticmethod
     def _words(folder: Path) -> list:
@@ -1079,26 +1539,46 @@ class PostMakerAgent(Agent):
         path = folder / "words.json"
         return [Word(**w) for w in json.loads(path.read_text())] if path.exists() else []
 
-    def _compose(self, video, folder, timeline, clips, credits, ch, n_segs) -> None:
+    def _compose(
+        self, video, folder, timeline, clips, credits, ch, n_segs, story: dict | None = None
+    ) -> None:
         lane = channels.language(ch)
-        hook = (video.script or {}).get("title", "")
+        hook = self._screen_hook(video)
+        hook = hook if len(hook) <= 70 else ""
+        cta = channels.cta(ch)
+        brand = brand_for(ch, video.script)
+        marks = None
+        starts: list[float] = []
+        if video.format == "long" and story:  # chapter starts from the voice timeline
+            from src.render.storyline import chapter_starts
+
+            counts = [len(c.segments) for c in LongScript.model_validate(video.script).chapters]
+            starts = chapter_starts(timeline, counts)
+            if len(starts) == len(story["labels"]) >= 3:
+                marks = list(zip(starts, story["labels"], strict=True))
         presenter = None
         if ch.presenter_enabled and ch.content_type != "story":
-            presenter = load_presenter(self.s.data_path / "twin" / "presenter")
+            presenter = self._talking(
+                video, folder, timeline, ch, bool(hook), bool(brand or cta), starts, n_segs
+            )
             if presenter is None:
-                log.warning("%s: presenter is on but data/twin/presenter/cutouts has no neutral.png", ch.slug)
+                presenter = load_presenter(self.s.data_path / "twin" / "presenter")
+            if presenter is None:
+                log.warning("%s: presenter is on but there is no face recording or cut-out photo", ch.slug)
         final = render_video(
             folder,
             clips,
             video.format,
             label=lane.ai_label if self.s.onscreen_ai_label else "",
             font=lane.caption_font,
-            hook=hook if len(hook) <= 70 else "",
-            cta=channels.cta(ch),
-            brand=brand_for(ch, video.script),
-            music=music_track(self.s.data_path / "music", video.id),
-            music_db=self.s.background_music_volume,
+            hook=hook,
+            cta=cta,
+            brand=brand,
+            music=music_track(self.s.data_path / "music", video.id, ch.slug),
+            music_db=ch.music_volume or self.s.background_music_volume,
             presenter=presenter,
+            chapters=marks,
+            language=getattr(video, "language", "hi") or "hi",
             on_progress=lambda i, n, what: progress.write(
                 folder,
                 "rendering",
@@ -1115,23 +1595,39 @@ class PostMakerAgent(Agent):
         }
         # AI-made presenter photos make the video synthetic media on YouTube ("none" also clears an
         # earlier render's value, since artifacts are merged)
+        if marks:  # the YouTube chapter list uses the same names as the screen
+            artifacts["storyline"] = story
+            artifacts["chapters"] = [[round(t, 3), name] for t, name in marks]
         artifacts["presenter"] = (
             ("ai" if presenter.synthetic else "photo") if presenter is not None else "none"
         )
-        if video.format == "long":  # thumbnail background = a frame from the opening shot
+        if hook:
+            artifacts["screen_hook"] = hook
+        if video.format in ("long", "short"):  # designed thumbnail / Shorts cover (src/thumbnails.py)
             plan = ContentPlan.model_validate(video.plan)
-            # clean footage (before captions / label) for the thumbnail background
-            frame = grab_frame(folder / "render" / "visuals.mp4", 1.5, folder / "thumb_bg.jpg")
-            artifacts["thumbnail"] = str(
-                render_thumbnail(plan.thumbnail_text, folder / "thumbnail.jpg", frame, lane.thumb_font)
+            long = video.format == "long"
+            # clean footage (before captions / label) for the long fallback's background
+            frame = (
+                grab_frame(folder / "render" / "visuals.mp4", 1.5, folder / "thumb_old_bg.jpg")
+                if long
+                else None
             )
+            spoken = "\n".join(seg.get("narration", "") for seg in timeline.get("segments", []))
+            thumb, info = thumbnails.make(
+                self.s, self.ctx.llm, video.id, video.channel, plan.working_title, spoken, credits, folder,
+                old_text=plan.thumbnail_text, old_frame=frame, old_font=lane.thumb_font,
+                stored_brief=video.artifacts.get("thumb_brief"), vertical=not long,
+            )  # fmt: skip
+            if thumb:
+                artifacts["thumbnail"] = str(thumb)
+            artifacts.update(info)
         with db.session(self.s.db_path) as ses:
             db.set_video_status(
                 ses,
                 video.id,
                 VideoStatus.rendered,
                 artifacts=artifacts,
-                note=f"{len(clips)} stock shots, {timeline['duration']:.0f}s",
+                note=f"{len(clips)} {shot_kind(credits)}, {timeline['duration']:.0f}s",
             )
 
     def run(self) -> AgentResult:
@@ -1154,7 +1650,7 @@ class PostMakerAgent(Agent):
             self.ctx.llm.unload()  # free memory for the MLX voice models
             for v in to_voice:
                 try:
-                    self.voice(v)
+                    self._voice(v)
                     voiced += 1
                 except db.StatusLocked as e:  # you skipped / it was published meanwhile: drop the late result
                     notes.append(f"#{v.id}: {e}")
@@ -1164,6 +1660,8 @@ class PostMakerAgent(Agent):
                         db.set_video_status(ses, v.id, VideoStatus.failed, error=f"voice QA: {e}")
                     notes.append(f"#{v.id} voice failed: {e}")
 
+        if voiced:
+            self.ctx.release_voice()  # voicing is done for this cycle: give the memory back
         rendered = 0
         with db.session(self.s.db_path) as ses:
             to_render = [

@@ -4,11 +4,12 @@ import { useAction, useApi } from "../api.js";
 import { Ago, Empty, Format, Loading, Status } from "../components/ui.jsx";
 import { ChannelBadge, ChannelPicker, useChannels } from "../components/channels.jsx";
 import { useGlobalChannel } from "../components/shell.jsx";
+import { useUrlState } from "../components/nav.jsx";
 
 export default function Library() {
-  const [status, setStatus] = useState("idea");
+  const [status, setStatus] = useUrlState("status", "idea");
   const [channel, setChannel] = useGlobalChannel();
-  const [text, setText] = useState("");
+  const [text, setText] = useUrlState("q");
   const params = new URLSearchParams(Object.entries({ status, channel, q: text }).filter(([, v]) => v)).toString();
   const q = useApi(`/topics?${params}`);
   const action = useAction();

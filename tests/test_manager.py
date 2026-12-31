@@ -150,3 +150,30 @@ def test_telegram_upload_retries_after_broken_pipe(tmp_path):
     video.write_bytes(b"x" * 1000)
     tg = Telegram("t", "42", httpx.Client(base_url="https://x/", transport=httpx.MockTransport(handler)))
     assert tg.send_file("video", video, "caption") == 7 and calls["n"] == 2
+
+
+def test_cycle_gives_the_ai_brain_back_at_the_end(make_ctx, monkeypatch):
+    m = Manager(make_ctx())
+    monkeypatch.setattr(m, "_cycle", lambda: ["done"])
+    llm = m.ctx.llm
+    before = llm.unloaded
+    assert m.cycle() == ["done"]
+    assert llm.unloaded == before + 1
+
+
+def test_cycle_goes_on_while_the_minute_pass_is_uploading(make_ctx):
+    """Live case: a long upload pass held the publish lock and the cycle crashed with CycleBusy."""
+    from src.agents.manager import CycleBusy
+
+    m = Manager(make_ctx())
+    calls = []
+    m.run_agent = lambda name, *a, **k: calls.append(name)
+    m.ensure_ollama = lambda: None
+
+    def busy(wait_s=0):
+        raise CycleBusy("another publish run is already in progress")
+
+    m._publish_steps = busy
+    m._cycle()
+    assert "post_maker" in calls and "uploader" not in calls
+    assert any("production continues" in line for line in m.report)

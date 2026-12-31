@@ -36,11 +36,23 @@ class LLM(Protocol):
 
 
 class OllamaLLM:
-    def __init__(self, model: str, host: str, temperature: float = 0.7, client: Any | None = None):
+    def __init__(
+        self,
+        model: str,
+        host: str,
+        temperature: float = 0.7,
+        client: Any | None = None,
+        max_loaded_gb: float = 0.0,
+        idle_minutes: float = 10.0,
+    ):
         import ollama
 
         self.model = model
         self.temperature = temperature
+        # Ollama's MLX runner keeps growing (gemma4:12b: 7.7 GB fresh, +~0.6 GB per request, 16 GB after
+        # a few hours) and never gives it back; past this size the model is reloaded fresh. 0 = never.
+        self.max_loaded_gb = max_loaded_gb
+        self.keep_alive = f"{max(0.0, idle_minutes):g}m"  # Ollama unloads the model after this idle time
         self.client = client or ollama.Client(host=host, timeout=REQUEST_TIMEOUT_S)
 
     def structured[T: BaseModel](
@@ -59,12 +71,13 @@ class OllamaLLM:
                         "num_ctx": CONTEXT_TOKENS,
                         "repeat_penalty": 1.1,
                     },
-                    keep_alive="10m",
+                    keep_alive=self.keep_alive,
                     **({"think": False} if self.model.startswith(THINKING_MODELS) else {}),
                 )
             except Exception as e:  # timeout, Ollama not running, model not pulled
                 raise LLMError(f"{self.model} request failed: {type(e).__name__}: {e}") from e
             content = resp.message.content or ""
+            self._trim()
             try:
                 return schema.model_validate_json(content)
             except ValidationError as e:
@@ -94,6 +107,30 @@ class OllamaLLM:
         if self._loaded():
             log.warning("%s still loaded after %.0fs — ending its stuck runner", self.model, wait_s)
             subprocess.run(["pkill", "-f", f"ollama runner --model {self.model}( |$)"], check=False)
+
+    def _trim(self) -> None:
+        """Reload the model fresh once it has grown past max_loaded_gb (see __init__)."""
+        if self.max_loaded_gb <= 0:
+            return
+        size = self._loaded_size()
+        if size is not None and size > self.max_loaded_gb * 1e9:
+            log.info("%s grew to %.1f GB in memory: reloading it fresh", self.model, size / 1e9)
+            self.unload()
+
+    def _loaded_size(self) -> float | None:
+        """Bytes this model takes in memory now (None = not loaded / unknown)."""
+        try:
+            running = self.client.ps()
+        except Exception:
+            return None
+        models = getattr(running, "models", None) or (
+            running.get("models", []) if isinstance(running, dict) else []
+        )
+        for m in models:
+            get = m.get if isinstance(m, dict) else lambda k, m=m: getattr(m, k, None)
+            if self.model in (get("model"), get("name")):
+                return float(get("size") or 0) or None
+        return None
 
     def _loaded(self) -> bool:
         try:
@@ -175,11 +212,25 @@ class RoutedLLM:
         self.tuned.unload()
 
 
-def get_llm(settings) -> "OllamaLLM | RoutedLLM":
-    base = OllamaLLM(settings.ollama_model, settings.ollama_host, settings.ollama_temperature)
+def get_mac_llm(settings) -> "OllamaLLM | RoutedLLM":
+    base = OllamaLLM(
+        settings.ollama_model,
+        settings.ollama_host,
+        settings.ollama_temperature,
+        max_loaded_gb=settings.ollama_max_loaded_gb,
+        idle_minutes=settings.ollama_idle_minutes,
+    )
     from src.finetune import TRAINED_KINDS, active_adapter
 
     adapter = active_adapter(settings)
     if adapter is None:
         return base
     return RoutedLLM(base, MlxTunedLLM(settings.finetune_base_model, str(adapter)), set(TRAINED_KINDS))
+
+
+def get_llm(settings) -> LLM:
+    """Cloud writers first when switched on in the portal (AI writer page), this Mac's model as the fallback.
+    The on/off and order are read for every call, so the chain is used even while the writer is off."""
+    from src.ai_writer import ChainLLM
+
+    return ChainLLM(settings, get_mac_llm(settings))

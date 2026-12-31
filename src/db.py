@@ -16,7 +16,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -49,6 +49,42 @@ class TopicStatus(StrEnum):
 
 def utcnow() -> datetime:
     return datetime.now(UTC).replace(microsecond=0)
+
+
+# --- Indian Standard Time: the studio's clock -------------------------------------------------------
+# Timestamps are stored in UTC; every "day" (quotas, charts, digests) and every time shown to you is IST.
+# Only YouTube's and the AI providers' own daily limits reset at midnight US Pacific (13:30 IST), which we
+# can't change — they're shown in IST too.
+def _ist():
+    from zoneinfo import ZoneInfo
+
+    return ZoneInfo("Asia/Kolkata")
+
+
+def ist(dt: datetime | None = None) -> datetime:
+    """`dt` (UTC; naive = UTC) — or now — in IST."""
+    dt = dt or utcnow()
+    return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).astimezone(_ist())
+
+
+def ist_date(dt: datetime | None = None) -> str:
+    """The IST calendar date (YYYY-MM-DD) of `dt` (or today)."""
+    return ist(dt).date().isoformat()
+
+
+def ist_day_start(now: datetime | None = None) -> datetime:
+    """Midnight IST today, as an aware UTC datetime (for comparing with stored timestamps)."""
+    return ist(now).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+
+
+def quota_since(days: int, now: datetime | None = None) -> datetime:
+    """Start of a quota period of `days` IST calendar days ending today: 1 = since midnight IST,
+    7 = today and the 6 days before."""
+    return ist_day_start(now) - timedelta(days=max(1, days) - 1)
+
+
+def ist_clock(dt: datetime | None) -> str:
+    return f"{ist(dt):%H:%M} IST" if dt else ""
 
 
 def parse_iso(value: str) -> datetime:
@@ -183,6 +219,10 @@ class Channel(SQLModel, table=True):
     voice_ref: str = ""  # your reference clip for this channel ("" = your main one for the language)
     voice_exaggeration: float = 0.35  # delivery energy (0 flat … 1 very expressive)
     voice_speed: float = 1.0
+    voice_tempo: float = 1.0  # own-voice character (src/audio/fx.py): 1.08 = 8% faster
+    voice_pitch: float = 0.0  # semitones; −1.2 = a little deeper
+    voice_reverb: float = 0.0  # 0 dry … 1 soft "mystery" room
+    music_volume: float = 0.0  # background music dB under the voice; 0 = the global setting
     presenter_name: str = ""
     intro: str = ""  # spoken after the hook; {name} = presenter, {channel} = channel name
     cta: str = ""  # end-card text ("" = the language default)
@@ -199,6 +239,9 @@ class Channel(SQLModel, table=True):
     paused_reason: str = ""
     risk_tier: str = "low"  # low | medium | high
     desk: str = ""  # specialist desk (src/desks): "" = the default for this channel
+    series_name: str = ""  # a running series ("कार की असली बात"): playlist + "भाग N" in descriptions
+    series_playlist_id: str = ""  # created on the first upload of the series
+    visual_mode: str = ""  # "" = stock footage + slides; "animation" = 3D scenes for Shorts (src/render/anim)
     created_at: datetime = Field(default_factory=utcnow)
 
 
@@ -301,6 +344,26 @@ class AgentRun(SQLModel, table=True):
     error: str | None = None
 
 
+class AICall(SQLModel, table=True):
+    """One writing step sent to an AI model (cloud or this Mac) — for the portal's AI writer page."""
+
+    __tablename__ = "ai_calls"
+    id: int | None = Field(default=None, primary_key=True)
+    at: datetime = Field(default_factory=utcnow, index=True)
+    provider: str = Field(index=True)  # gemini | groq:<model> | mac
+    model: str = ""
+    task: str = ""  # schema name, e.g. FactSheet, ShortScript, SafetyReview
+    video_id: int | None = None
+    requests: int = 1  # HTTP requests, fix attempts included
+    tokens_in: int = 0
+    tokens_out: int = 0
+    seconds: float = 0.0
+    ok: bool = True
+    note: str = ""  # why it fell back / failed
+    request: str = ""  # what was sent: system prompt + messages (JSON), for the portal's call details
+    response: str = ""  # what came back: every reply, fix attempts included (or the error)
+
+
 class KV(SQLModel, table=True):
     """Small bits of agent state (Telegram update offset, …)."""
 
@@ -330,7 +393,12 @@ def log_event(s: Session, video_id: int, status: str, note: str = "") -> None:
 # only when missing — new databases already get them from the SQLModel definitions above.
 ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("channels", "desk", "VARCHAR NOT NULL DEFAULT ''"),
+    ("channels", "visual_mode", "VARCHAR NOT NULL DEFAULT ''"),
     ("channels", "presenter_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("channels", "voice_tempo", "FLOAT NOT NULL DEFAULT 1.0"),
+    ("channels", "voice_pitch", "FLOAT NOT NULL DEFAULT 0.0"),
+    ("channels", "voice_reverb", "FLOAT NOT NULL DEFAULT 0.0"),
+    ("channels", "music_volume", "FLOAT NOT NULL DEFAULT 0.0"),
     ("topics", "language", "VARCHAR NOT NULL DEFAULT 'en'"),
     ("videos", "language", "VARCHAR NOT NULL DEFAULT 'en'"),
     ("videos", "reject_reason", "VARCHAR"),
@@ -356,6 +424,10 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("channels", "art_style", "VARCHAR NOT NULL DEFAULT ''"),
     ("channels", "made_for_kids", "BOOLEAN NOT NULL DEFAULT 0"),
     ("channels", "youtube_category", "VARCHAR NOT NULL DEFAULT ''"),
+    ("ai_calls", "request", "TEXT NOT NULL DEFAULT ''"),
+    ("ai_calls", "response", "TEXT NOT NULL DEFAULT ''"),
+    ("channels", "series_name", "VARCHAR NOT NULL DEFAULT ''"),
+    ("channels", "series_playlist_id", "VARCHAR NOT NULL DEFAULT ''"),
 ]
 
 # Before channels, the language code was the channel: en → the English channel, hi → the Hindi channel (slug aiguru-hi, now Daily News World).
@@ -567,6 +639,25 @@ def count_videos_since(s: Session, fmt: str, since: datetime, channel: str) -> i
     return s.exec(q).one()
 
 
+UNFINISHED = (
+    VideoStatus.planned,
+    VideoStatus.scripted,
+    VideoStatus.verified,
+    VideoStatus.voiced,
+    VideoStatus.rendered,
+    VideoStatus.awaiting_approval,
+    VideoStatus.approved,
+)
+
+
+def count_unfinished(s: Session, fmt: str, channel: str) -> int:
+    """Items of a format on one channel still in the production line (planned … approved, not yet up)."""
+    q = select(func.count()).where(
+        Video.format == fmt, Video.channel == channel, col(Video.status).in_(UNFINISHED)
+    )
+    return s.exec(q).one()
+
+
 def status_counts(s: Session) -> dict[str, int]:
     rows = s.exec(select(Video.status, func.count()).group_by(Video.status))
     return {str(status): n for status, n in rows}
@@ -596,7 +687,7 @@ def kv_set(s: Session, key: str, value: str) -> None:
 # general pool (default 10,000 units/day).
 
 YOUTUBE_DAILY_UNITS = 10_000
-COST = {"search": 1, "list": 1, "upload": 1, "thumbnail": 50, "update": 50}
+COST = {"search": 1, "list": 1, "upload": 1, "thumbnail": 50, "update": 50, "insert": 50}
 BUCKETS = ("units", "upload", "search")
 _BUCKET_KEY = {"units": "yt_quota", "upload": "yt_uploads", "search": "yt_searches"}
 
@@ -605,6 +696,16 @@ def _quota_day() -> str:
     from zoneinfo import ZoneInfo
 
     return datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
+
+
+def youtube_reset_at(now: datetime | None = None) -> datetime:
+    """Next midnight US Pacific (when YouTube's daily quota resets) as aware UTC — 13:30 IST in winter,
+    12:30 IST in US summer time."""
+    from zoneinfo import ZoneInfo
+
+    pt = (now or utcnow()).astimezone(ZoneInfo("America/Los_Angeles"))
+    nxt = (pt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return nxt.astimezone(UTC)
 
 
 def quota_used(s: Session, bucket: str = "units") -> int:

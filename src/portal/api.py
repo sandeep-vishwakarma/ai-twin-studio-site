@@ -18,16 +18,22 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import col, func, or_, select
 
-from src import autopilot, channels, db
+from src import autopilot, channels, db, progress
 from src.agents.base import Context
 from src.agents.manager import AGENTS, CycleBusy, Manager
 from src.config import PROJECT_ROOT, Settings, get_settings
 from src.db import VideoStatus
 from src.languages import LANGS
+from src.planner.guardrails import code_problems
 from src.portal import eta, settings_store, stats
 
 DIST = PROJECT_ROOT / "portal" / "dist"
 NEEDS_YOU = (VideoStatus.awaiting_approval, VideoStatus.blocked, VideoStatus.failed)
+
+
+def _youtube_id(url: str | None) -> str | None:
+    m = re.search(r"(?:shorts/|v=|youtu\.be/)([A-Za-z0-9_-]{6,})", url or "")
+    return m.group(1) if m else None
 
 
 def _title(v: db.Video) -> str:
@@ -54,6 +60,16 @@ def _summary(v: db.Video) -> dict:
         "created_at": v.created_at,
         "updated_at": v.updated_at,
     }
+
+
+def _reads_code(script: dict | None) -> bool:
+    """True when a saved script's narration has code, JSON or URLs in it (short or chaptered long)."""
+    if not isinstance(script, dict):
+        return False
+    segs = list(script.get("segments") or [])
+    for ch in script.get("chapters") or []:
+        segs += ch.get("segments") or []
+    return any(code_problems(str(seg.get("narration", ""))) for seg in segs if isinstance(seg, dict))
 
 
 def _read_json(path: str | None) -> Any:
@@ -106,7 +122,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for fmt, (target, days) in channels.quotas(ch).items():
                     if target:
                         quota[f"{fmt}_{ch.slug}"] = {
-                            "done": db.count_videos_since(ses, fmt, now - timedelta(days=days), ch.slug),
+                            "done": db.count_videos_since(ses, fmt, db.quota_since(days, now), ch.slug),
                             "target": target,
                             "period": "day" if days == 1 else "week",
                             "channel": ch.name,
@@ -266,7 +282,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     stage = (
                         VideoStatus.verified if err.startswith(("voice", "render")) else VideoStatus.planned
                     )
-                    if stage == VideoStatus.planned:  # rewrite from scratch: drop chapters saved earlier
+                    # ...unless the script reads code aloud (#173: a JSON body): re-voicing that fails again
+                    if stage == VideoStatus.verified and _reads_code(v.script):
+                        stage = VideoStatus.planned
+                    # a long script that was only too long keeps its chapters: the retry re-assembles
+                    # and trims them in seconds instead of rewriting for half an hour
+                    too_long = "total runtime" in err and "long script" in err
+                    if stage == VideoStatus.planned and not too_long:  # rewrite: drop chapters saved earlier
                         (s.videos_path / f"{video_id:05d}" / "chapters_partial.json").unlink(missing_ok=True)
                     db.set_video_status(
                         ses, video_id, stage, note=f"retry requested from the portal (was {v.status})"
@@ -340,7 +362,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         log_path = s.data_path / "logs" / "portal-actions.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a") as log:
-            log.write(f"\n=== {db.utcnow():%Y-%m-%d %H:%M:%S} UTC  twin {' '.join(args)}\n")
+            log.write(f"\n=== {db.ist():%Y-%m-%d %H:%M:%S} IST  twin {' '.join(args)}\n")
             proc = subprocess.Popen(  # own process: models never stay loaded in the portal
                 [str(autopilot.twin_binary()), *args], cwd=PROJECT_ROOT, stdout=log, stderr=subprocess.STDOUT
             )
@@ -397,13 +419,89 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def save_settings(changes: dict[str, Any]) -> dict:
         try:
             return settings_store.update(changes)
+        except settings_store.Locked as e:
+            raise HTTPException(409, str(e)) from e
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/run-state")
+    def run_state() -> dict:
+        return progress.run_state(s.data_path, s.videos_path)
+
+    # --- AI writer (cloud providers + the Mac) ---------------------------------------------------------------
+
+    def _with_fresh_keys() -> Settings:
+        """Keys added to .env after the portal started count straight away (only for this portal's views/tests)."""
+        if settings is not None:  # tests / an explicit configuration
+            return s
+        cur = settings_store.current()
+        return s.model_copy(update={"gemini_api_key": cur.gemini_api_key, "groq_api_key": cur.groq_api_key})
+
+    @app.get("/api/ai")
+    def ai_overview() -> dict:
+        from src.portal import ai_view
+
+        return ai_view.overview(_with_fresh_keys())
+
+    @app.get("/api/ai/calls")
+    def ai_calls(
+        offset: int = Query(0, ge=0),
+        limit: int = Query(50, ge=1, le=500),
+        provider: str | None = None,
+        task: str | None = None,
+        ok: bool | None = None,
+        video_id: int | None = None,
+        q: str | None = None,
+    ) -> dict:
+        from src.portal import ai_view
+
+        return ai_view.calls(s, offset, limit, provider, task, ok, video_id, q)
+
+    @app.get("/api/ai/calls/{call_id}")
+    def ai_call(call_id: int) -> dict:
+        from src.portal import ai_view
+
+        out = ai_view.call(s, call_id)
+        if out is None:
+            raise HTTPException(404, "unknown call")
+        return out
+
+    @app.post("/api/ai/config")
+    def ai_config(body: dict[str, Any]) -> dict:
+        """Live: the next AI call uses it, even inside a running cycle."""
+        from src import ai_writer
+
+        try:
+            cfg = ai_writer.save_config(s.db_path, body)
+        except (ValueError, TypeError) as e:
+            raise HTTPException(400, str(e)) from e
+        state = "on" if cfg["enabled"] else "off (the Mac writes everything)"
+        return {"message": f"AI writer saved — cloud writing {state}; applies from the next AI call"}
+
+    @app.post("/api/ai/test/{pid:path}")
+    def ai_test(pid: str) -> dict:
+        from src import ai_writer
+
+        p = next((p for p in ai_writer.load_config(s.db_path)["providers"] if p["id"] == pid), None)
+        if p is None:
+            raise HTTPException(404, "unknown provider")
+        out = ai_writer.test_provider(_with_fresh_keys(), p)
+        if not out["ok"]:
+            raise HTTPException(502, out["message"])
+        return {"message": out["message"]}
+
+    @app.post("/api/ai/unpark/{pid:path}")
+    def ai_unpark(pid: str) -> dict:
+        from src import ai_writer
+
+        ai_writer.unpark(s.db_path, pid)
+        return {"message": f"{pid} will be tried again from the next AI call"}
 
     @app.get("/api/stats")
     def get_stats() -> dict:
         return {
             "output_by_day": stats.output_by_day(s),
+            "published_by_day": stats.published_by_day(s),
             "funnel": stats.funnel(s),
             "agents": stats.agent_health(s),
             "trend_tags": stats.trend_tags(s),
@@ -540,7 +638,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # --- channels ---------------------------------------------------------------------------
 
     @app.get("/api/published")
-    def published(channel: str | None = None) -> dict:
+    def published(
+        channel: str | None = None,
+        sort: str = Query("views", pattern="^(views|recent)$"),
+        offset: int = Query(0, ge=0),
+        limit: int | None = Query(None, ge=1, le=200),
+        format: str | None = None,
+        days: int | None = Query(None, ge=1, le=3650),
+    ) -> dict:
         """Every video on YouTube with its views / likes / comments (refreshed by the analytics agent)."""
         from src.learning import performance
 
@@ -551,6 +656,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if channel:
             query = query.where(db.Video.channel == channel)
+        if format:
+            query = query.where(db.Video.format == format)
+        if days:
+            query = query.where(col(db.Publication.published_at) >= db.utcnow() - timedelta(days=days))
         with db.session(s.db_path) as ses:
             rows = ses.exec(query).all()
         now = db.utcnow()
@@ -568,16 +677,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "views": p.views or 0, "likes": p.likes or 0, "comments": p.comments or 0,
                 "views_per_day": round((p.views or 0) / days, 1), "score": performance(p),
                 "published_at": p.published_at, "stats_at": p.stats_at,
+                "youtube_id": _youtube_id(p.url), "language": v.language,
             })  # fmt: skip
-        items.sort(key=lambda x: x["views"], reverse=True)
+        if sort == "recent":
+            items.sort(key=lambda x: str(x["published_at"] or ""), reverse=True)
+        else:
+            items.sort(key=lambda x: x["views"], reverse=True)
         stats_at = max((i["stats_at"] for i in items if i["stats_at"]), default=None)
-        return {"items": items, "total_views": sum(i["views"] for i in items), "stats_at": stats_at}
+        total_views = sum(i["views"] for i in items)
+        total = len(items)
+        if limit is not None:
+            items = items[offset : offset + limit]
+            for i in items:  # the local copy, while it is kept (30 days after publishing)
+                f = s.videos_path / f"{i['id']:05d}" / "final.mp4"
+                i["file"] = str(f) if f.is_file() else None
+        return {"items": items, "total": total, "total_views": total_views, "stats_at": stats_at}
 
     @app.get("/api/network")
     def network_overview() -> dict:
         from src.portal import network
 
         return network.overview(s)
+
+    @app.get("/api/channels/subscribers")
+    def channel_subscribers(refresh: bool = False) -> dict:
+        """Subscriber count per channel (cached 3 h; refresh=true re-reads YouTube, 1 unit per channel)."""
+        from src.portal import subscribers
+
+        return subscribers.counts(s, force=refresh)
+
+    @app.get("/api/channels/{slug}/subscribers")
+    def channel_subscriber_list(slug: str, refresh: bool = False) -> dict:
+        """The channel's subscribers whose subscriptions are public (cached 1 h)."""
+        from src.portal import subscribers
+
+        try:
+            return subscribers.subscriber_list(s, slug, force=refresh)
+        except KeyError as e:
+            raise HTTPException(404, str(e)) from e
 
     @app.get("/api/channels/{slug}/page")
     def channel_page(slug: str) -> dict:
@@ -593,7 +730,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Every channel in your priority order, with what the Channels page needs to edit it."""
         out = []
         with db.session(s.db_path) as ses:
-            day = db.utcnow() - timedelta(days=1)
+            day = db.quota_since(1)  # made today (IST)
             for ch in channels.all_channels(s):
                 made = ses.exec(
                     select(func.count()).where(db.Video.channel == ch.slug, db.Video.created_at >= day)

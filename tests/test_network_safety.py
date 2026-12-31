@@ -252,6 +252,76 @@ def test_youtube_quota_errors_postpone_instead_of_failing(make_ctx, settings, tm
         assert db.quota_left(ses, settings, "upload") == 0 and db.quota_left(ses, settings, "units") > 0
 
 
+UPLOAD_LIMIT = (
+    '<HttpError 400 when requesting None returned "The user has exceeded the number of videos they may '
+    "upload.\". Details: \"[{'reason': 'uploadLimitExceeded'}]\">"
+)
+
+
+def test_a_channels_upload_limit_only_holds_that_channel(make_ctx, settings, tmp_path):
+    from src.agents.uploader import channel_upload_block
+
+    channels.update(settings, "aiguru-hi", {"enabled": True})
+    channels.reorder(settings, ["aiguru-hi", "main-en"])
+    first = _rendered(settings, tmp_path, "aiguru-hi")
+    second = _rendered(settings, tmp_path, "aiguru-hi")
+    other = _rendered(settings, tmp_path, "main-en")
+    with db.session(settings.db_path) as ses:
+        for vid in (first, second, other):
+            db.set_video_status(ses, vid, VideoStatus.approved)
+    ctx = make_ctx()
+    pub = ctx.overrides["youtube_publisher"]
+    real_upload, calls = pub.upload, []
+
+    def upload(path, **k):
+        calls.append(path)
+        if len(calls) == 1:  # the Hindi channel hit YouTube's per-channel limit
+            raise RuntimeError(UPLOAD_LIMIT)
+        return real_upload(path, **k)
+
+    pub.upload = upload
+    result = UploaderAgent(ctx).run()
+    notes = " ".join(result.notes)
+    assert _status(settings, first) == _status(settings, second) == VideoStatus.approved
+    assert _status(settings, other) == VideoStatus.published  # the other channel kept uploading
+    assert len(calls) == 2  # the held channel's second video wasn't even tried
+    assert "upload limit for this channel" in notes and f"#{first}, #{second}" in notes
+    assert "other channels keep uploading" in notes
+    with db.session(settings.db_path) as ses:  # the API quota is not marked used up
+        assert db.quota_left(ses, settings, "upload") == settings.youtube_daily_uploads - 1
+    block = channel_upload_block(settings, "aiguru-hi")
+    assert block and "exceeded the number of videos" in block["reason"]
+    later = db.utcnow() + timedelta(hours=settings.youtube_upload_limit_retry_hours, minutes=1)
+    assert channel_upload_block(settings, "aiguru-hi", now=later) is None  # tries again after the pause
+
+
+def test_a_held_channel_uploads_again_after_the_pause(make_ctx, settings, tmp_path):
+    from src.agents.uploader import block_channel_uploads
+
+    vid = _rendered(settings, tmp_path)
+    with db.session(settings.db_path) as ses:
+        db.set_video_status(ses, vid, VideoStatus.approved)
+    block_channel_uploads(settings, "main-en", "limit", now=db.utcnow() - timedelta(hours=10))
+    UploaderAgent(make_ctx()).run()
+    assert _status(settings, vid) == VideoStatus.published
+
+
+def test_rate_limits_wait_for_the_next_run_without_using_up_the_day(make_ctx, settings, tmp_path):
+    vid = _rendered(settings, tmp_path)
+    with db.session(settings.db_path) as ses:
+        db.set_video_status(ses, vid, VideoStatus.approved)
+    ctx = make_ctx()
+
+    def slow_down(*a, **k):
+        raise RuntimeError("<HttpError 403 reason: rateLimitExceeded>")
+
+    ctx.overrides["youtube_publisher"].upload = slow_down
+    result = UploaderAgent(ctx).run()
+    assert _status(settings, vid) == VideoStatus.approved and "next run" in " ".join(result.notes)
+    with db.session(settings.db_path) as ses:
+        assert db.quota_left(ses, settings, "upload") == settings.youtube_daily_uploads
+
+
 def test_a_backlog_uploads_in_channel_priority_order(make_ctx, settings, tmp_path):
     channels.update(settings, "aiguru-hi", {"enabled": True})
     channels.reorder(settings, ["aiguru-hi", "main-en"])  # the Hindi channel is your top priority
@@ -394,7 +464,111 @@ def test_uploads_use_their_own_quota_bucket(make_ctx, settings, tmp_path):
             db.set_video_status(ses, vid, VideoStatus.approved)
         db.quota_spend(ses, 9_000)  # a busy research day in the general pool doesn't block uploads
     channels.update(settings, "main-en", {"min_upload_gap_hours": 0})
+    settings.uploads_per_run = 10
     UploaderAgent(make_ctx()).run()
     assert all(_status(settings, v) == VideoStatus.published for v in vids)
     with db.session(settings.db_path) as ses:
-        assert db.quota_used(ses, "upload") == 6 and db.quota_used(ses) == 9_000
+        # each upload's own channel comment costs 50 units from the general pool
+        assert db.quota_used(ses, "upload") == 6 and db.quota_used(ses) == 9_000 + 6 * 50
+
+
+def test_a_big_backlog_uploads_a_few_per_pass(make_ctx, settings, tmp_path):
+    """Live case: 59 approved videos in one pass held the publish lock and the production cycle crashed."""
+    settings.uploads_per_run = 2
+    channels.update(settings, "main-en", {"min_upload_gap_hours": 0})
+    vids = [_rendered(settings, tmp_path) for _ in range(3)]
+    with db.session(settings.db_path) as ses:
+        for vid in vids:
+            db.set_video_status(ses, vid, VideoStatus.approved)
+    result = UploaderAgent(make_ctx()).run()
+    assert [_status(settings, v) for v in vids].count(VideoStatus.published) == 2
+    assert "continue on the next pass" in " ".join(result.notes)
+
+
+def test_uploads_on_one_channel_are_spaced_out(make_ctx, settings, tmp_path):
+    """Live case: 10 Shorts of one channel went out within 15 minutes and competed with each other."""
+    vids = [_rendered(settings, tmp_path) for _ in range(3)]
+    with db.session(settings.db_path) as ses:
+        for vid in vids:
+            db.set_video_status(ses, vid, VideoStatus.approved)
+    result = UploaderAgent(make_ctx()).run()
+    assert [_status(settings, v) for v in vids].count(VideoStatus.published) == 1
+    assert "spaced out" in " ".join(result.notes)
+
+
+def test_nothing_uploads_outside_the_upload_hours(make_ctx, settings, tmp_path):
+    from datetime import datetime
+
+    from src.agents.uploader import in_upload_hours
+
+    settings.upload_hours_ist = "7-23"
+    assert not in_upload_hours(settings, datetime(2026, 12, 30, 20, 0))  # 01:30 IST
+    assert in_upload_hours(settings, datetime(2026, 12, 30, 6, 0))  # 11:30 IST
+    settings.upload_hours_ist = "5-5"  # never
+    vid = _rendered(settings, tmp_path)
+    with db.session(settings.db_path) as ses:
+        db.set_video_status(ses, vid, VideoStatus.approved)
+    result = UploaderAgent(make_ctx()).run()
+    assert _status(settings, vid) == VideoStatus.approved
+    assert "upload hours" in " ".join(result.notes)
+
+
+def test_uploads_link_the_full_video_subscribe_and_series_and_the_channel_comments(
+    make_ctx, settings, tmp_path
+):
+    from tests.fakes import FakePublisher
+
+    channels.update(settings, "main-en", {"min_upload_gap_hours": 0, "series_name": "AI in a minute"})
+    long_id = _rendered(settings, tmp_path, fmt="long")
+    with db.session(settings.db_path) as ses:
+        db.kv_set(ses, "yt_subs:main-en", '{"id": "UC123", "subscribers": 3}')
+        ses.add(
+            db.Publication(
+                video_id=long_id, platform="youtube", status="published",
+                url="https://youtu.be/LONG1", published_at=db.utcnow() - timedelta(days=1),
+            )
+        )  # fmt: skip
+        db.set_video_status(ses, long_id, VideoStatus.published)
+    shorts = [_rendered(settings, tmp_path) for _ in range(2)]
+    with db.session(settings.db_path) as ses:
+        for vid in shorts:
+            db.set_video_status(ses, vid, VideoStatus.approved)
+    pub = FakePublisher()
+    UploaderAgent(make_ctx(youtube_publisher=pub)).run()
+    first = pub.uploads[0]["description"]
+    assert "Watch the full video: https://youtu.be/LONG1" in first
+    assert "https://www.youtube.com/channel/UC123?sub_confirmation=1" in first
+    assert "AI in a minute — part 2" in first and "AI in a minute — part 3" in pub.uploads[1]["description"]
+    assert pub.playlists == [{"title": "AI in a minute", "privacy": settings.youtube_privacy}]  # made once
+    assert pub.playlist_items == [("PL1", "yt1"), ("PL1", "yt2")]
+    assert channels.get(settings, "main-en").series_playlist_id == "PL1"
+    assert [c[0] for c in pub.comments] == ["yt1", "yt2"]
+    assert "https://youtu.be/LONG1" in pub.comments[0][1] and "sub_confirmation=1" in pub.comments[0][1]
+
+
+def test_a_failed_comment_never_fails_the_upload(make_ctx, settings, tmp_path):
+    from tests.fakes import FakePublisher
+
+    class NoComments(FakePublisher):
+        def comment(self, video_id, text):
+            raise RuntimeError("commentsDisabled")
+
+    vid = _rendered(settings, tmp_path)
+    with db.session(settings.db_path) as ses:
+        db.set_video_status(ses, vid, VideoStatus.approved)
+    result = UploaderAgent(make_ctx(youtube_publisher=NoComments())).run()
+    assert _status(settings, vid) == VideoStatus.published
+    assert "comment not posted" in " ".join(result.notes)
+
+
+def test_the_channels_own_cta_goes_into_the_script_brief():
+    from types import SimpleNamespace
+
+    from src.agents.post_maker import PostMakerAgent
+
+    agent = PostMakerAgent.__new__(PostMakerAgent)
+    plan = make_plan()
+    agent.channel = SimpleNamespace(cta="", series_name="")
+    assert agent._cta(plan) == plan.call_to_action
+    agent.channel = SimpleNamespace(cta="Subscribe to Auto Junction", series_name="कार की असली बात")
+    assert "Subscribe to Auto Junction" in agent._cta(plan) and "कार की असली बात" in agent._cta(plan)

@@ -13,6 +13,8 @@ def settings(tmp_path):
         seeds_dir=tmp_path / "seeds",
         secrets_dir=tmp_path / "secrets",
         presenter_mode="twin",  # most tests cover the twin flow; faceless tests switch it explicitly
+        voice_in_subprocess=False,  # tests inject fake voices into this process
+        upload_hours_ist="0-24",  # tests run at any hour; the upload-hours tests set their own
     )
 
 

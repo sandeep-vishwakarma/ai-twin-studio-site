@@ -1,5 +1,6 @@
 """Command line entry point: `twin <command>` (or `python -m src.cli <command>`)."""
 
+import contextlib
 import logging
 from typing import Annotated
 
@@ -70,6 +71,34 @@ def _manager():
     return Manager(Context(get_settings()))
 
 
+def _stay_awake() -> None:
+    """Keep the Mac awake while production runs: during this cycle and for 35 minutes after it, so the next
+    cycle (every 30 min) starts and takes over. Uses macOS `caffeinate` (-i idle sleep; -s system sleep while on
+    power). The display may still sleep; closing the lid on battery still sleeps the Mac."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    if (
+        sys.platform != "darwin"
+        or not (exe := shutil.which("caffeinate"))
+        or os.environ.get("AITWIN_NO_CAFFEINATE")
+    ):
+        return
+    hold = f"{exe} -i -s -w {os.getpid()}; exec {exe} -i -s -t {STAY_AWAKE_AFTER_S}"
+    with contextlib.suppress(OSError):
+        subprocess.Popen(
+            ["/bin/sh", "-c", hold],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,  # outlives this cycle
+        )
+
+
+STAY_AWAKE_AFTER_S = 35 * 60
+
+
 @app.command()
 def run(
     loop: Annotated[bool, typer.Option(help="keep running, one cycle every --every minutes")] = False,
@@ -77,12 +106,31 @@ def run(
 ) -> None:
     """Manager: run one full cycle of all agents (or loop forever)."""
     db.current_actor.set("manager")
+    _stay_awake()
     m = _manager()
     if loop:
         console.print(f"Manager running every {every:g} min — Ctrl-C to stop")
         m.run_forever(every)
-    for line in m.cycle():
-        console.print(line)
+    for report in m.run_while_busy():  # back-to-back cycles while videos are being made
+        for line in report:
+            console.print(line)
+    _thumbnail_backfill(m)
+
+
+def _thumbnail_backfill(m) -> None:
+    """After the cycles: a few new thumbnails / covers for older videos on verified channels (cloud writer
+    only, and a large quota reserve so uploads never wait for it)."""
+    from src import thumbnails as th
+
+    try:
+        for line in th.backfill(m.ctx, limit=THUMB_BACKFILL_PER_RUN, reserve_units=THUMB_BACKFILL_RESERVE):
+            console.print(f"🖼 {line}")
+    except Exception as e:  # never let it fail the run
+        console.print(f"🖼 thumbnail backfill skipped: {e}")
+
+
+THUMB_BACKFILL_PER_RUN = 4
+THUMB_BACKFILL_RESERVE = 3000  # units of today's YouTube quota it never touches
 
 
 @app.command()
@@ -127,6 +175,11 @@ def approvals() -> None:
     db.current_actor.set("manager")  # automated, not you (taps are still recorded as "you (phone)")
     for line in _manager().quick():
         console.print(line)
+    from src import autopilot as ap
+
+    with contextlib.suppress(Exception):  # never let the watchdog break the approvals pass
+        if ap.kick_manager_if_overdue(get_settings()):
+            console.print("⏰ no Manager cycle for a while (timer lost after sleep?) — started one")
 
 
 @app.command()
@@ -371,6 +424,37 @@ def clean_descriptions(
 
 
 @app.command()
+def thumbnails(
+    redraw: Annotated[bool, typer.Option(help="draw new-style thumbnails for older published videos")] = True,
+    upload: Annotated[bool, typer.Option(help="set them on YouTube (verified channels only)")] = True,
+    limit: Annotated[int, typer.Option(help="set at most N thumbnails")] = 20,
+    channel: Annotated[str | None, typer.Option(help="only this channel (slug)")] = None,
+) -> None:
+    """Backfill: new thumbnails / Shorts covers for videos already on YouTube, on verified channels."""
+    from src import thumbnails as th
+    from src.agents.base import Context
+
+    for line in th.backfill(Context(get_settings()), redraw, upload, limit, channel):
+        console.print(line)
+
+
+@app.command("memory-report")
+def memory_report() -> None:
+    """Send the Mac's memory status to Telegram (launchd runs this every 10 minutes)."""
+    from src.memory_report import send
+
+    console.print(send(get_settings()))
+
+
+@app.command("channel-report")
+def channel_report() -> None:
+    """Send each channel's subscribers and views (with hourly and daily change) to Telegram (launchd: hourly)."""
+    from src.channel_report import send
+
+    console.print(send(get_settings()))
+
+
+@app.command()
 def status() -> None:
     """Twin, library and pipeline state at a glance."""
     from sqlmodel import func, select
@@ -391,7 +475,9 @@ def status() -> None:
     console.print(f"Library: {trends_n} trending videos tracked, {ideas} unused topic ideas")
     for name, r in runs.items():
         console.print(
-            f"  {name:<15} last ok run: {r.started_at:%Y-%m-%d %H:%M} UTC" if r else f"  {name:<15} never run"
+            f"  {name:<15} last ok run: {db.ist(r.started_at):%Y-%m-%d %H:%M} IST"
+            if r
+            else f"  {name:<15} never run"
         )
     table = Table("status", "items")
     for st in db.VideoStatus:

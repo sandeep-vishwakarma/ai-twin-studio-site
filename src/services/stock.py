@@ -41,18 +41,60 @@ class StockClip:
         return f"{re.sub(r'-?\d+$', '', slug).replace('-', ' ')} {self.tags}".strip()
 
 
+def _target_short_side(f: dict, portrait: bool) -> int:
+    """1080p, except a landscape clip in a Short: it is shown 1080 px wide (scaled down from 1280 at 720p,
+    from 1920 at 1080p), so 720p looks the same there and downloads about half the bytes."""
+    landscape = f["width"] > f["height"]
+    return 720 if portrait and landscape and f["width"] >= 1080 else 1080
+
+
 def pick_file(files: list[dict], portrait: bool) -> dict | None:
-    """The rendition closest to 1080p on the short side (avoids downloading 4K)."""
+    """The rendition closest to the size the video needs (avoids downloading 4K)."""
     sized = [f for f in files if f.get("width") and f.get("height") and f.get("link")]
     good = [f for f in sized if min(f["width"], f["height"]) >= 720]
     if not good:
         return None
     return min(
-        good, key=lambda f: (abs(min(f["width"], f["height"]) - 1080), (f["height"] > f["width"]) != portrait)
+        good,
+        key=lambda f: (
+            abs(min(f["width"], f["height"]) - _target_short_side(f, portrait)),
+            (f["height"] > f["width"]) != portrait,
+        ),
     )
 
 
 _STOP = {"a", "an", "the", "of", "on", "in", "with", "and", "for", "to", "at", "your", "its", "is", "screen"}
+# Camera / mood words say how a shot looks, not what is in it — a tag match on them isn't a real match.
+_STOP |= {
+    "closeup",
+    "close",
+    "modern",
+    "sleek",
+    "stylized",
+    "stylised",
+    "morning",
+    "light",
+    "lighting",
+    "animation",
+    "animated",
+    "view",
+    "shot",
+    "background",
+    "footage",
+    "beautiful",
+    "slow",
+    "motion",
+    "side",
+    "top",
+    "dark",
+    "bright",
+    "glowing",
+    "cinematic",
+    "abstract",
+    "concept",
+    "icon",
+    "scene",
+}
 
 
 def relevance(query: str, clip: StockClip) -> int:
@@ -88,6 +130,12 @@ AVOID_TAGS = {
     "operation",
     "skin",
     "body",
+    # raw chroma-key footage looks broken in a finished video
+    "green-screen",
+    "green screen",
+    "greenscreen",
+    "chroma",
+    "chroma-key",
 }
 
 
@@ -109,25 +157,50 @@ class StockLibrary:
     def search(self, query: str, portrait: bool, min_seconds: float) -> list[StockClip]:
         raise NotImplementedError
 
+    def _search(self, query: str, portrait: bool, min_seconds: float) -> list[StockClip]:
+        """search() with a per-run memo: broadening and fallbacks repeat queries, and Pixabay allows
+        100 requests a minute."""
+        memo = self.__dict__.setdefault("_memo", {})
+        key = (query.lower(), portrait, round(min(min_seconds, 4), 1))
+        if key not in memo:
+            memo[key] = self.search(query, portrait, min_seconds)
+        return memo[key]
+
     def find(
         self, query: str, portrait: bool, min_seconds: float, exclude: set[int], fallback: str
     ) -> StockClip:
-        """Best unused safe clip for `query`, broadening the search if nothing fits. Ranked by how well
-        its tags match the shot, then the requested orientation, then length (to avoid looping)."""
+        """Best unused safe clip for `query`. A clip must have at least one of the searched words in its
+        tags (search engines return loosely related results — bees for "torque converter"); if the
+        line's words find nothing that matches, the channel's own niche footage is used (`fallback`,
+        comma-separated queries), then any safe clip. Ranked by tag match, orientation, length."""
         words = query.split()
-        for q in dict.fromkeys(
-            a for a in (query, " ".join(words[:2]), words[0] if words else "", fallback) if a
-        ):
-            fresh = [c for c in self.search(q, portrait, min_seconds) if c.id not in exclude and is_safe(c)]
+        own = dict.fromkeys(a for a in (query, " ".join(words[:2]), words[0] if words else "") if a)
+        fallbacks = list(dict.fromkeys(f.strip() for f in fallback.split(",") if f.strip()))
+
+        def rank(c: StockClip, q: str = "") -> tuple:
+            return (
+                relevance(query, c),
+                relevance(q, c),
+                (c.height > c.width) == portrait,
+                c.duration >= min_seconds,
+            )
+
+        for q in own:  # the line's own words, matched in the tags
+            fresh = [
+                c for c in self._search(q, portrait, min_seconds)
+                if c.id not in exclude and is_safe(c) and relevance(q, c) > 0
+            ]  # fmt: skip
             if fresh:
-                return max(
-                    fresh,
-                    key=lambda c: (
-                        relevance(query, c),
-                        (c.height > c.width) == portrait,
-                        c.duration >= min_seconds,
-                    ),
-                )
+                return max(fresh, key=rank)
+        for q in fallbacks:  # this channel's niche footage instead of something random
+            fresh = [c for c in self._search(q, portrait, min_seconds) if c.id not in exclude and is_safe(c)]
+            if fresh:
+                return max(fresh, key=lambda c, q=q: rank(c, q))
+        # every fresh clip for these words is already used: reuse the best-matching safe one rather than stall
+        for q in dict.fromkeys([query, *fallbacks]):
+            safe = [c for c in self._search(q, portrait, min_seconds) if is_safe(c)]
+            if safe:
+                return max(safe, key=lambda c, q=q: rank(c, q))
         raise StockError(f"no suitable stock clip for “{query}”")
 
     def download(self, clip: StockClip, attempts: int = 3) -> Path:
@@ -135,6 +208,9 @@ class StockLibrary:
         path = self.cache_dir / f"{clip.source}_{clip.id}_{min(clip.width, clip.height)}p.mp4"
         if path.exists() and path.stat().st_size > 0:
             return path
+        for other in self.cache_dir.glob(f"{clip.source}_{clip.id}_*p.mp4"):  # same clip, other size
+            if other.stat().st_size > 0:
+                return other
         tmp = path.with_suffix(".part")
         for attempt in range(1, attempts + 1):
             try:
@@ -155,14 +231,24 @@ class StockLibrary:
         raise AssertionError("unreachable")
 
     def _get(self, url: str, params: dict) -> httpx.Response:
-        for attempt in range(1, 4):
+        limited = 0
+        attempt = 0
+        while True:
+            attempt += 1
             try:
-                return self.http.get(url, params=params)
+                resp = self.http.get(url, params=params)
             except httpx.HTTPError as e:
-                if attempt == 3:
+                if attempt >= 3:
                     raise StockError(f"{self.source} search failed: {type(e).__name__}") from e
                 time.sleep(2 * attempt)
-        raise AssertionError("unreachable")
+                continue
+            # Per-minute limits (Pixabay: 100 / minute): a long video's 70+ searches hit it every time,
+            # and giving up for the cycle meant starting over — and hitting it again — 30 minutes later.
+            if resp.status_code == 429 and limited < 3:
+                limited += 1
+                time.sleep(_retry_after(resp))
+                continue
+            return resp
 
     def _check(self, resp: httpx.Response) -> dict:
         if resp.status_code == 429:
@@ -171,6 +257,16 @@ class StockLibrary:
             raise StockError(f"{self.source} rejected the API key ({resp.status_code}) — check .env")
         resp.raise_for_status()
         return resp.json()
+
+
+def _retry_after(resp: httpx.Response) -> float:
+    """Seconds to wait before retrying a 429: the server's Retry-After / X-RateLimit-Reset, else a minute."""
+    for header in ("retry-after", "x-ratelimit-reset"):
+        try:
+            return min(max(float(resp.headers[header]), 1.0), 65.0)
+        except (KeyError, ValueError):
+            continue
+    return 61.0
 
 
 class Pixabay(StockLibrary):
@@ -276,3 +372,54 @@ def stock_library(settings) -> StockLibrary:
     if settings.stock_provider == "pexels":
         return Pexels(settings.pexels_api_key, cache)
     return Pixabay(settings.pixabay_api_key, cache)
+
+
+PLACEHOLDERS = {"n/a", "na", "none", "null", "nil", "-", "--", "no clip", "not applicable", "slide", "tbd"}
+_FILLER = {
+    "a",
+    "an",
+    "the",
+    "of",
+    "with",
+    "and",
+    "showing",
+    "shows",
+    "for",
+    "on",
+    "in",
+    "to",
+    "clean",
+    "minimalist",
+    "simple",
+    "modern",
+    "information",
+    "info",
+    "slide",
+    "slides",
+    "card",
+    "graphic",
+    "text",
+    "high-level",
+    "bullet",
+    "bullets",
+    "points",
+    "including",
+    "features",
+    "comparing",
+    "comparison",
+    "list",
+    "screen",
+    "background",
+    "style",
+}
+
+
+def clip_query(stock_query: str | None, visual_prompt: str | None = "", default: str = "technology") -> str:
+    """A usable footage search: the line's stock_query unless it is a placeholder ("N/A", "none"), else the
+    main words of the picture description, else `default`."""
+    q = (stock_query or "").strip().strip(".\"'")
+    if q and q.lower() not in PLACEHOLDERS:
+        return q
+    words = [w.strip(".,:;'\"()") for w in (visual_prompt or "").split()]
+    words = [w for w in words if w and w.lower() not in _FILLER and not w.lower().startswith("'")]
+    return " ".join(words[:3]) or default

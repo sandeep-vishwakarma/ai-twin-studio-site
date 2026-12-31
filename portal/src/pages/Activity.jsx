@@ -1,13 +1,13 @@
-import { useState } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
 import { useApi } from "../api.js";
 import { Ago, Empty, Loading, asDate } from "../components/ui.jsx";
 import { EventList } from "./Dashboard.jsx";
+import { useUrlState } from "../components/nav.jsx";
 
 const AGENTS = ["", "identification", "planning", "post_maker", "content_verify", "uploader"];
 
 export default function ActivityPage() {
-  const [agent, setAgent] = useState("");
+  const [agent, setAgent] = useUrlState("agent");
   const runs = useApi(`/runs?limit=200${agent ? `&agent=${agent}` : ""}`);
   const events = useApi("/events?limit=300");
   return (

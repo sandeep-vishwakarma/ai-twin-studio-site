@@ -96,3 +96,28 @@ def status() -> dict[str, str]:
             pid, last_exit, _ = line.split("\t")
             out[name] = "running" if pid != "-" else f"scheduled (last exit {last_exit})"
     return out
+
+
+MANAGER_OVERDUE_MIN = 40  # the Manager runs every 30 min; this late means its launchd timer was lost
+
+
+def kick_manager_if_overdue(s: Settings, now=None, launchctl=_launchctl) -> bool:
+    """launchd sometimes loses the Manager's 30-min timer after the Mac sleeps (seen 31 Dec: no cycle for an
+    hour after waking). The approvals job runs every minute, so it checks: no cycle started for
+    MANAGER_OVERDUE_MIN → start one now. A no-op while a cycle is running (launchctl kickstart without -k
+    never starts a second copy, and the Manager lock would refuse one anyway)."""
+    from datetime import timedelta
+
+    from sqlmodel import col, select
+
+    from src import db
+
+    if sys.platform != "darwin" or not (AGENTS_DIR / f"{LABEL_PREFIX}.manager.plist").exists():
+        return False
+    with db.session(s.db_path) as ses:
+        last = ses.exec(
+            select(db.AgentRun).where(db.AgentRun.agent == "guardian").order_by(col(db.AgentRun.id).desc())
+        ).first()  # the guardian is the first agent of every cycle
+    if last is not None and (now or db.utcnow()) - last.started_at < timedelta(minutes=MANAGER_OVERDUE_MIN):
+        return False
+    return launchctl("kickstart", f"gui/{os.getuid()}/{LABEL_PREFIX}.manager").returncode == 0

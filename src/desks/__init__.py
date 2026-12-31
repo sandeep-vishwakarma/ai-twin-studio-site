@@ -19,6 +19,10 @@ from src.planner.guardrails import check_text
 from src.planner.schema import Scene
 
 SLIDE_KINDS = ("title", "bullets", "stat", "compare", "steps", "checklist", "alert", "quote", "timeline")
+SOURCE_KINDS = (
+    "article",
+    "page",
+)  # our own article card / a screenshot of an official page (code places them)
 SCENE_KINDS = ("clip", *SLIDE_KINDS)
 
 
@@ -73,7 +77,29 @@ SLIDE_USES = {
     "alert": "a warning card: heading = the danger, items = what to watch for",
     "quote": "one short memorable line (items[0]) and who said it (label)",
     "timeline": "dated milestones, each item 'year/date: event'",
+    "article": "a news-style headline in OUR words (heading, at most 8 words) and one short supporting line "
+    "(items[0]) — never a publication's name, never quoted as if a newspaper wrote it",
 }
+
+# Pages whose screenshots may be shown (government and public-domain / free-licence sites). News sites
+# never: their text, photos and design are the publisher's — they get our own article card instead.
+OFFICIAL_SITES = (
+    "gov.in", "nic.in", "rbi.org.in", "nasa.gov", "who.int", "un.org", "worldbank.org", "wikipedia.org",
+)  # fmt: skip
+SOURCE_LIMIT = {"short": 1, "long": 4}  # source scenes per video: evidence, not someone else's content
+
+
+def official(url: str) -> bool:
+    from urllib.parse import urlparse
+
+    host = (urlparse(url or "").hostname or "").lower()
+    return bool(host) and any(host == d or host.endswith("." + d) for d in OFFICIAL_SITES)
+
+
+def source_label(url: str, site: str) -> str:
+    """The credit under a screenshot / on an article card (Wikipedia needs its licence named)."""
+    return f"{site} (CC BY-SA 4.0)" if "wikipedia.org" in (url or "") else site
+
 
 DESKS: dict[str, Desk] = {
     d.key: d
@@ -88,6 +114,7 @@ DESKS: dict[str, Desk] = {
         ),
         Desk(
             key="tech_howto",
+            min_share=0.5,  # own slides over generic stock (growth plan, 30 Dec)
             title="Tech how-to",
             writer=(
                 "Teach a trick the viewer can try right now: exact menu names, the order of taps, what "
@@ -105,6 +132,7 @@ DESKS: dict[str, Desk] = {
         ),
         Desk(
             key="cyber_alert",
+            min_share=0.5,  # own slides over generic stock (growth plan, 30 Dec)
             title="Cyber safety",
             writer=(
                 "Protect the viewer: how the scam works (no step a criminal could copy), the warning signs, "
@@ -128,6 +156,7 @@ DESKS: dict[str, Desk] = {
         ),
         Desk(
             key="science",
+            min_share=0.35,  # own slides over generic stock (growth plan, 30 Dec)
             title="Space & science",
             writer=(
                 "Make the viewer feel wonder, then explain simply with one everyday comparison for every "
@@ -145,6 +174,7 @@ DESKS: dict[str, Desk] = {
         ),
         Desk(
             key="auto_specs",
+            min_share=0.45,  # own slides over generic stock (growth plan, 30 Dec)
             title="Cars & bikes",
             writer=(
                 "Talk like a trusted car reviewer for Indian buyers: price (ex-showroom), range or mileage, "
@@ -165,6 +195,7 @@ DESKS: dict[str, Desk] = {
         ),
         Desk(
             key="business_story",
+            min_share=0.45,  # own slides over generic stock (growth plan, 30 Dec)
             title="Business stories",
             writer=(
                 "Tell the brand's story like a case study: the problem, the founder's insight, the turning "
@@ -180,6 +211,7 @@ DESKS: dict[str, Desk] = {
         ),
         Desk(
             key="finance",
+            min_share=0.5,  # own slides over generic stock (growth plan, 30 Dec)
             title="Personal finance",
             writer=(
                 "Educate, never advise: explain the rule or product, show a worked example with simple "
@@ -198,6 +230,7 @@ DESKS: dict[str, Desk] = {
         ),
         Desk(
             key="gov_schemes",
+            min_share=0.5,  # own slides over generic stock (growth plan, 30 Dec)
             title="Government schemes",
             writer=(
                 "Help citizens use a scheme: who is eligible, the benefit, documents needed, how to apply "
@@ -216,6 +249,7 @@ DESKS: dict[str, Desk] = {
         ),
         Desk(
             key="cinema",
+            min_share=0.35,  # own slides over generic stock (growth plan, 30 Dec)
             title="Cinema & OTT",
             writer=(
                 "Lively film talk: release, cast, what's interesting, box office only with a source. No "
@@ -234,6 +268,7 @@ DESKS: dict[str, Desk] = {
         ),
         Desk(
             key="world_affairs",
+            min_share=0.35,  # own slides over generic stock (growth plan, 30 Dec)
             title="World affairs",
             writer=(
                 "Neutral newsroom tone: what happened, why it matters to India, the background, what's next. "
@@ -575,9 +610,15 @@ def tidy(scene: Scene, line: str) -> Scene:
         feature, *values = rows[0]
         items = [f"{c}: {v} {feature}".strip() for c, v in zip(cols[1:], values, strict=False) if v and c]
         kind, heading = "bullets", heading or feature
+    if kind in SOURCE_KINDS:
+        items, cols, rows, value = items[:2], [], [], ""
+        label = scene.label  # the source credit is set by code, not the model
     out = scene.model_copy(update={"kind": kind, "heading": heading, "items": items, "value": value,
-                                   "label": label, "columns": cols, "rows": rows})  # fmt: skip
+                                   "label": label, "columns": cols, "rows": rows,
+                                   "source_url": scene.source_url if kind == "page" else ""})  # fmt: skip
     enough = {
+        "article": bool(heading),
+        "page": bool(heading and scene.source_url),
         "title": bool(heading),
         "stat": bool(value and (label or heading)),
         "compare": len(cols) >= 2 and len(rows) >= 2,
@@ -613,6 +654,11 @@ EXAMPLES = {  # placeholders only — real-looking numbers here get copied into 
     "alert": {"kind": "alert", "heading": "<स्कैम का नाम>", "items": ["<चेतावनी संकेत 1>", "<संकेत 2>", "<संकेत 3>"]},
     "quote": {"kind": "quote", "items": ["<एक यादगार लाइन>"], "label": "<किसने कहा>"},
     "timeline": {"kind": "timeline", "heading": "<किसका सफ़र>", "items": ["<साल>: <घटना>", "<साल>: <घटना>"]},
+    "article": {
+        "kind": "article",
+        "heading": "<ख़बर जैसी हेडलाइन, हमारे शब्दों में>",
+        "items": ["<मुख्य बात एक लाइन में>"],
+    },
 }
 
 _HINTS = (
@@ -714,3 +760,47 @@ def plan_scenes(
                 slide = tidy(made.model_copy(update={"kind": kind}), context)
         out.append(slide if slide.kind != "clip" else _clip(sc))
     return out
+
+
+def source_spots(
+    lines: list[str], scenes: list[Scene], facts: list[dict], limit: int
+) -> list[tuple[int, dict]]:
+    """Up to `limit` lines that state a researched fact, for an on-screen source (official pages first,
+    never the first or last line, at least 3 lines apart, and never a third visual card in a row)."""
+    from src.research import backing_fact
+
+    if limit <= 0 or not facts:
+        return []
+    found = [(i, f) for i in range(1, len(lines) - 1) if (f := backing_fact(lines[i], facts))]
+    found.sort(key=lambda x: (not official(x[1].get("url", "")), x[0]))
+    picks: list[tuple[int, dict]] = []
+    for i, f in found:
+        if len(picks) >= limit or any(abs(i - j) < 3 for j, _ in picks):
+            continue
+        left = right = 0
+        while i - left - 1 >= 0 and scenes[i - left - 1].kind != "clip":
+            left += 1
+        while i + right + 1 < len(scenes) and scenes[i + right + 1].kind != "clip":
+            right += 1
+        if left + right + 1 > 2:
+            continue
+        picks.append((i, f))
+    return picks
+
+
+def stock_fallbacks(desk: "Desk | None", default: str = "technology abstract") -> str:
+    """Comma-separated niche footage searches for when a line's own words find nothing that matches:
+    the first few words of each of the desk's stock hints ("cars driving Indian, EV charging, …")."""
+    hints = getattr(desk, "stock_hints", "")
+    if desk is None or getattr(desk, "key", "") == "general" or not hints:
+        return default
+    picks = []
+    for hint in hints.rstrip(".").split(",")[:4]:
+        words = [
+            w
+            for w in hint.split()
+            if w.lower() not in {"of", "the", "a", "an", "on", "in", "with", "and", "at"}
+        ]
+        if words:
+            picks.append(" ".join(words[:3]))
+    return ", ".join([*picks, default])

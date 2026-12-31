@@ -14,9 +14,14 @@ from pathlib import Path
 STAGES = ["planning", "writing", "verifying", "voicing", "rendering", "approval", "uploading"]
 
 
+# The item this process is working on right now (set by write), so AI calls can be tagged with their video.
+current: dict = {}
+
+
 def write(folder: Path | None, stage: str, done: int, total: int, detail: str = "") -> None:
     if folder is None:
         return
+    current.update(video_id=int(folder.name) if folder.name.isdigit() else None, stage=stage, detail=detail)
     with contextlib.suppress(OSError):
         (folder / "progress.json").write_text(
             json.dumps(
@@ -66,3 +71,27 @@ def cycle_running(data_path: Path) -> bool:
             return True
         fcntl.flock(f, fcntl.LOCK_UN)
         return False
+
+
+def run_state(data_path: Path, videos_path: Path) -> dict:
+    """Is a cycle running, and what is it doing right now (the newest progress.json of a live process)."""
+    running = cycle_running(data_path)
+    state: dict = {"running": running}
+    if not running:
+        return state
+    newest, newest_m = None, 0.0
+    with contextlib.suppress(OSError):
+        for f in videos_path.glob("*/progress.json"):
+            m = f.stat().st_mtime
+            if m > newest_m:
+                newest, newest_m = f, m
+    live = read(newest.parent) if newest else None
+    if live and process_alive(live.get("pid")):
+        state.update(
+            video_id=int(newest.parent.name) if newest.parent.name.isdigit() else None,
+            stage=live.get("stage"),
+            done=live.get("done"),
+            total=live.get("total"),
+            detail=live.get("detail", ""),
+        )
+    return state

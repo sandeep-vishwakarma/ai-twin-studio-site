@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { ArrowLeft, BookOpen, Clock, ExternalLink, Eye, Film, Hand, Lightbulb, Pause, Play, Rocket, Settings as SettingsIcon, Sparkles, Upload, Zap } from "lucide-react";
@@ -10,6 +9,8 @@ import { fromNow } from "../components/production.jsx";
 import { Details } from "./Channels.jsx";
 import { ReelCard } from "./Reels.jsx";
 import { PublishedViews } from "../components/published.jsx";
+import { SubscriberCount } from "../components/subscribers.jsx";
+import { BackLink, useUrlState } from "../components/nav.jsx";
 
 const n = (x) => Intl.NumberFormat("en", { notation: "compact" }).format(x || 0);
 
@@ -18,7 +19,7 @@ export default function ChannelPage() {
   const list = useApi("/channels", { refetchInterval: 15000 });
   const net = useApi("/network", { refetchInterval: 10000 });
   const page = useApi(`/channels/${slug}/page`, { refetchInterval: 10000 });
-  const [tab, setTab] = useState("overview");
+  const [tab, setTab] = useUrlState("tab", "overview", { push: true });
   const ch = list.data?.channels.find((c) => c.slug === slug);
   const card = net.data?.channels.find((c) => c.slug === slug);
   if (list.data && !ch) return <Empty>No channel “{slug}”. <Link className="text-indigo-600" to="/channels">All channels</Link></Empty>;
@@ -30,7 +31,7 @@ export default function ChannelPage() {
   ];
   return (
     <div className="space-y-6">
-      <Link to="/channels" className="inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-800"><ArrowLeft className="h-4 w-4" /> All channels</Link>
+      <BackLink to="/channels" className="inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-800"><ArrowLeft className="h-4 w-4" /> All channels</BackLink>
       <Hero ch={ch} card={card} />
       <div className="sticky top-[57px] z-20 -mx-1 flex gap-1 overflow-x-auto rounded-2xl border border-slate-200 bg-white/90 p-1 shadow-sm backdrop-blur">
         {tabs.map(([k, label, Icon]) => (
@@ -70,6 +71,7 @@ function Hero({ ch, card }) {
               {ch.name}
               <span className={`chip ${st.label === "live" ? "bg-emerald-100 text-emerald-800" : st.label === "paused" ? "bg-rose-100 text-rose-800" : "bg-amber-100 text-amber-800"}`}>{st.label}</span>
               {card.boosted && <span className="chip bg-fuchsia-100 text-fuchsia-800"><Rocket className="h-3 w-3" /> boosted</span>}
+              <SubscriberCount ch={ch} className="text-sm" />
             </h1>
             <div className="text-sm text-slate-500">
               {ch.handle && <a className="hover:underline" href={`https://www.youtube.com/${ch.handle}`} target="_blank" rel="noreferrer">{ch.handle} <ExternalLink className="inline h-3 w-3" /></a>}

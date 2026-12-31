@@ -140,6 +140,7 @@ def token_path(s: Settings, ch: Channel) -> Path:
 _TYPES = {name: f.annotation for name, f in Channel.model_fields.items()}
 NOT_EDITABLE = {"slug", "created_at", "token_file", "logo_path", "banner_path"}  # images: upload endpoint
 EDITABLE = set(Channel.model_fields) - NOT_EDITABLE  # the portal's Channels page and `twin channel set`
+VISUAL_MODES = ("", "animation")  # "": stock footage + slides; "animation": 3D scenes for Shorts
 LIST_FIELDS = {
     "trend_queries",
     "topic_include",
@@ -174,6 +175,8 @@ def update(s: Settings, slug: str, changes: dict) -> str:
 
         if changes["desk"] and changes["desk"] not in DESKS:
             raise ValueError(f"unknown desk {changes['desk']!r} (one of: {', '.join(DESKS)})")
+    if "visual_mode" in changes and changes["visual_mode"] not in VISUAL_MODES:
+        raise ValueError(f"visual_mode must be one of: {', '.join(repr(m) for m in VISUAL_MODES)}")
     values = {k: _coerce(k, v) for k, v in changes.items()}
     with db.session(s.db_path) as ses:
         ensure_seeded(s, ses)

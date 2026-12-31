@@ -24,10 +24,19 @@ class Settings(BaseSettings):
     ollama_host: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen3:8b"
     ollama_temperature: float = 0.7
+    # The Mac model is reloaded fresh once Ollama reports it bigger than this (its MLX runner keeps
+    # growing with every request: gemma4:12b goes from 7.7 GB to 16 GB in a few hours). 0 = never.
+    ollama_max_loaded_gb: float = 9.5
+    # Minutes the Mac model stays loaded after its last request. Writing calls come seconds apart, so a
+    # short wait costs nothing there and frees ~8 GB soon after the writing is done.
+    ollama_idle_minutes: float = 2.0
+    # Voice each video in its own short-lived process: the MLX voice + Whisper models (~4–6 GB) are only
+    # truly given back to macOS when a process exits (src/agents/voice_worker.py)
+    voice_in_subprocess: bool = True
     ollama_bin: str = "~/ollama/ollama"  # started automatically by the Manager if not running
 
     # Self-improvement: fine-tune the writer on your approved scripts (LoRA via MLX; see src/finetune.py)
-    finetune_enabled: bool = True
+    finetune_enabled: bool = False  # off: you chose not to download the training model (31 Dec)
     finetune_min_examples: int = 60
     finetune_base_model: str = "Qwen/Qwen3-8B-MLX-4bit"
 
@@ -81,6 +90,15 @@ class Settings(BaseSettings):
     # Story channels: AI cartoon illustrations (src/render/illustrate.py), in a separate environment
     image_python: str = "~/.aitwin/mflux/bin/python"
     image_model_dir: str = "models/z-image-turbo-q4"  # under data/
+    # Channels with visual_mode "animation": 3D scenes for Shorts (src/render/anim)
+    blender_bin: str = "/Applications/Blender.app/Contents/MacOS/Blender"
+    # kept free in each cloud writer's daily budget for animation scene plans (one request per Short)
+    animation_reserve_requests: int = 5
+    animation_reserve_tokens: int = 30000
+    # The end of each cloud budget kept for voice fixes too: rewording a line on the Mac loads the ~8 GB
+    # LLM beside the voice models, which pushed both into swap
+    voice_fix_reserve_requests: int = 20
+    voice_fix_reserve_tokens: int = 20000
     # "My voice": narrate with your own cloned voice (data/twin/voice_ref.wav, voice_ref_hi.wav, …)
     # instead of the preset AI voice. YouTube treats cloning your own voice as a minor edit, so those
     # uploads aren't declared as synthetic media (no "AI" label); AI-voiced ones still are.
@@ -94,6 +112,9 @@ class Settings(BaseSettings):
     background_music_volume: float = -24.0  # dB under the voice; only used if data/music/ has tracks
     stock_provider: Literal["pixabay", "pexels"] = "pixabay"
     pixabay_api_key: str = ""
+    # Cloud writers (portal → AI writer). Keys stay in .env; the portal only shows "set / missing".
+    gemini_api_key: str = ""
+    groq_api_key: str = ""
     pexels_api_key: str = ""  # Pexels paused new keys (Dec 2026); kept for anyone who already has one
 
     # Post maker — voice (mlx-audio) and transcription QA (mlx-whisper)
@@ -113,6 +134,14 @@ class Settings(BaseSettings):
     youtube_daily_units: int = 10_000
     youtube_daily_uploads: int = 100
     youtube_daily_searches: int = 100
+    # YouTube also limits how many videos one channel may upload in a day ("The user has exceeded the number
+    # of videos they may upload"). Only that channel waits, then tries again after this many hours.
+    youtube_upload_limit_retry_hours: float = 3.0
+    # Uploads per pass (every minute): a big backlog goes out a few at a time so the publish lock is
+    # free in between and a production cycle never waits behind an hour of uploads.
+    uploads_per_run: int = 4
+    upload_hours_ist: str = "7-23"  # uploads only go out between these IST hours (when viewers are awake)
+    engage_comment: bool = True  # the channel comments on each new upload (question + full-video link)
     # Production never waits for the upload quota: finished videos queue up and upload in channel priority
     # after each daily reset. >0 pauses new videos once this many are waiting for upload (stale-trend guard).
     upload_backlog_limit: int = 0

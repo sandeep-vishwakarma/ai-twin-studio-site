@@ -98,6 +98,18 @@ def _same_lines(messages):
     return PolishedLines(sentences=[m.group(1) for m in re.finditer(r"^\d+\. (.*)$", text, re.M)])
 
 
+def _no_storyline(_messages):
+    from src.llm import LLMError
+
+    raise LLMError("no chapter names in this test")
+
+
+def _no_screen_hook(_messages):
+    from src.llm import LLMError
+
+    raise LLMError("no Hindi hook in this test")
+
+
 class FakeLLM:
     """Returns queued outputs per schema; records every call."""
 
@@ -113,6 +125,9 @@ class FakeLLM:
         self.queues.setdefault("Scene", [lambda _m: _empty_scene()] * 500)
         # the Hindi editor: by default returns the lines unchanged
         self.queues.setdefault("PolishedLines", [_same_lines] * 500)
+        # chapter names for long videos: by default "not made", so the English titles stay
+        self.queues.setdefault("Storyline", [_no_storyline] * 50)
+        self.queues.setdefault("ScreenHook", [_no_screen_hook] * 50)
         self.calls = []
         self.systems = []  # the system prompt of each call, in step with `calls`
         self.unloaded = 0
@@ -165,6 +180,7 @@ class FakeReader:
 class FakePublisher:
     def __init__(self):
         self.uploads, self.thumbs = [], []
+        self.playlists, self.playlist_items, self.comments = [], [], []
 
     def upload(
         self,
@@ -196,6 +212,17 @@ class FakePublisher:
 
     def set_thumbnail(self, video_id, image):
         self.thumbs.append((video_id, Path(image)))
+
+    def create_playlist(self, title, description="", privacy="public"):
+        self.playlists.append({"title": title, "privacy": privacy})
+        return f"PL{len(self.playlists)}"
+
+    def add_to_playlist(self, playlist_id, video_id):
+        self.playlist_items.append((playlist_id, video_id))
+
+    def comment(self, video_id, text):
+        self.comments.append((video_id, text))
+        return f"c{len(self.comments)}"
 
 
 class FakePhone:

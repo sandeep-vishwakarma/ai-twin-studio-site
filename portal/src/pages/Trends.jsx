@@ -1,13 +1,13 @@
-import { useState } from "react";
 import { ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { useAction, useApi } from "../api.js";
 import { Ago, Empty, Loading, tooltipProps } from "../components/ui.jsx";
 import { useChannels } from "../components/channels.jsx";
+import { useUrlState } from "../components/nav.jsx";
 
 export default function Trends() {
-  const [kind, setKind] = useState("");
-  const [source, setSource] = useState("");
+  const [kind, setKind] = useUrlState("kind");
+  const [source, setSource] = useUrlState("source");
   const q = useApi(`/trends?limit=300${kind ? `&shorts=${kind === "short"}` : ""}`, { refetchInterval: 30000 });
   const stats = useApi("/stats", { refetchInterval: 60000 });
   const jobs = useApi("/jobs", { refetchInterval: 3000 });

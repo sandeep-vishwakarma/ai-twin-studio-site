@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, GripVertical, Mic, Save,
 import { useAction, useApi } from "../api.js";
 import { Loading } from "../components/ui.jsx";
 import { ChannelAvatar, StateDot } from "../components/channels.jsx";
+import { SubscriberCount } from "../components/subscribers.jsx";
 
 // The fields you edit per channel, grouped. kind: text | int | float | bool | select:<a|b> (or a=Label|b=Label) | color | lang
 const SECTIONS = [
@@ -36,6 +37,10 @@ const SECTIONS = [
     fields: [
       ["voice_mode", "Voice", "select:own|ai", "own = your cloned voice (no YouTube AI label) · ai = preset AI voice"],
       ["voice_exaggeration", "Delivery energy", "float", "0 = flat · 0.35 = natural · 0.7+ = very lively"],
+      ["voice_tempo", "Voice speed", "float", "Your voice only · 1 = as recorded · 1.08 = 8% faster (pitch stays the same)"],
+      ["voice_pitch", "Voice depth (semitones)", "float", "0 = natural · −1.2 = a little deeper (mystery) · +1 = brighter"],
+      ["voice_reverb", "Voice echo", "float", "0 = dry · 1 = soft mystery room"],
+      ["music_volume", "Background music volume (dB)", "float", "0 = the global setting · −15 = clearly heard · −24 = subtle. Tracks: data/music/<channel>/, else data/music/"],
       ["voice_ref", "Own delivery sample (optional)", "text", "Path to a 20–30 s recording in this channel's tone; empty = your main sample"],
       ["presenter_name", "Your name", "text", "Said in the intro"],
       ["intro", "Intro line", "text", "Spoken right after the hook. {name} = your name, {channel} = channel name"],
@@ -67,6 +72,7 @@ const SECTIONS = [
     title: "Name on video & branding",
     fields: [
       ["show_name_bug", "Channel name on video", "bool", "Corner name for the whole video + a name card during the intro + name on the end card"],
+      ["visual_mode", "Visuals for Shorts", "select:=Stock footage + slides|animation=3D animation made for the script", "3D animation: every line gets its own animated space scene (planets, stars, fields…), rendered in Blender (~25 min per Short). Scene plans need a cloud writer; when none is free, or the topic isn't about space, the Short uses stock footage. Long videos always use stock footage"],
       ["presenter_enabled", "You as the presenter", "bool", "Your cut-out photo in the bottom corner, pointing at slides and changing pose with the script (photos in data/twin/presenter/cutouts). If the photos are AI-made from yours, the video is declared as altered/synthetic content on YouTube"],
       ["accent_color", "Brand colour", "color", ""],
       ["handle", "Handle", "text", "@handle shown on the end card"],
@@ -183,8 +189,9 @@ function Row({ ch, rank, languages, open, toggle, up, down }) {
           <div className="flex min-w-0 items-center gap-2">
             <Link to={`/channels/${ch.slug}`} className="truncate font-semibold hover:underline">{ch.name}</Link>
             <StateDot ch={ch} />
+            <SubscriberCount ch={ch} className="shrink-0" />
           </div>
-          <div className="truncate text-xs text-slate-500">{ch.content_type === "story" ? "📖 story serial · " : ""}{ch.niche || "—"} · {ch.made_24h} made in 24 h</div>
+          <div className="truncate text-xs text-slate-500">{ch.content_type === "story" ? "📖 story serial · " : ""}{ch.niche || "—"} · {ch.made_24h} made today (IST)</div>
         </div>
         <div className="hidden flex-wrap justify-end gap-1.5 md:flex">
           <span className={`${chip} ${ch.voice_mode === "own" ? (ch.voice_ready ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800") : "bg-slate-100 text-slate-600"}`}>

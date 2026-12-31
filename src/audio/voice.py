@@ -22,6 +22,8 @@ import numpy as np
 from src.audio.align import Word, align_words, wer
 from src.audio.captions import write_captions
 from src.audio.engines import ASREngine, TTSEngine
+from src.audio.fx import VoiceFx
+from src.audio.fx import apply as apply_fx
 from src.planner.schema import VideoScript
 
 SEGMENT_GAP_S = 0.18
@@ -92,7 +94,10 @@ def _cached_section(meta_path: Path, wav_path: Path, narration: str, max_wer: fl
     in this same voice (switching to your own voice re-voices everything)."""
     try:
         meta = json.loads(meta_path.read_text())
-        if meta["narration"] != narration or meta.get("voice", "") != voice or not wav_path.exists():
+        # a section reworded for the voice is saved under its new text; "source" is the script's line
+        if narration not in (meta["narration"], meta.get("source")):
+            return None
+        if meta.get("voice", "") != voice or not wav_path.exists():
             return None
         audio, sr = _read_wav(wav_path)
         words = [Word(**w) for w in meta["words"]]
@@ -113,6 +118,7 @@ def voice_script(
     on_progress: Callable[[int, int], None] | None = None,
     rephrase: Callable[[str, int], str | None] | None = None,
     rewrites: int = 3,
+    fx: VoiceFx | None = None,
 ) -> VoiceResult:
     voice_id = (
         f"{type(tts).__name__}:{getattr(tts, 'model_id', '')}:{getattr(tts, 'voice', '')}:{ref_audio or ''}"
@@ -180,7 +186,7 @@ def voice_script(
                 )
         write_wav(seg_path, audio, sr)  # the kept attempt may not be the last one written
         meta_path.write_text(json.dumps({
-            "narration": text, "voice": voice_id, "wer": score, "attempts": used, "sample_rate": sr,
+            "narration": text, "source": seg.narration, "voice": voice_id, "wer": score, "attempts": used, "sample_rate": sr,
             "words": [w.to_dict() for w in heard_words],
         }, ensure_ascii=False))  # fmt: skip
         worst = max(worst, score)
@@ -213,6 +219,19 @@ def voice_script(
 
     voice_path = out_dir / "voice.wav"
     write_wav(voice_path, np.concatenate(pieces), sr)
+    if fx is not None and fx.active:  # the channel's voice character; only tempo moves the timings
+        before = len(np.concatenate(pieces))
+        apply_fx(voice_path, fx, sr)
+        with wave.open(str(voice_path)) as f:
+            scale = f.getnframes() / before  # measured, so captions stay locked to the real audio
+
+        def moved(t: float) -> float:
+            return round(t * scale, 3)
+
+        offset = moved(offset)
+        for row in timeline:
+            row["start"], row["end"] = moved(row["start"]), moved(row["end"])
+        all_words = [Word(w.text, moved(w.start), moved(w.end)) for w in all_words]
     timeline_path = out_dir / "timeline.json"
     timeline_path.write_text(json.dumps({"duration": round(offset, 3), "segments": timeline}, indent=2))
     words_path = out_dir / "words.json"

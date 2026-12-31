@@ -6,6 +6,7 @@ from datetime import timedelta
 from sqlmodel import col, select
 
 from src import channels, db, scheduler
+from src.agents.uploader import channel_upload_block
 from src.config import Settings
 from src.db import VideoStatus
 
@@ -21,7 +22,7 @@ def _iso(dt):
 
 def overview(s: Settings) -> dict:
     now = db.utcnow()
-    day, week = now - timedelta(days=1), now - timedelta(days=7)
+    day, week = db.quota_since(1, now), db.quota_since(7, now)  # today / last 7 days, IST
     chans = channels.all_channels(s)
     with db.session(s.db_path) as ses:
         videos = list(ses.exec(select(db.Video).where(db.Video.updated_at >= now - timedelta(days=60))))
@@ -85,6 +86,7 @@ def overview(s: Settings) -> dict:
             "last_published": _iso(ps["last"]), "ideas": ideas[ch.slug], "new_reels": reels[ch.slug],
             "planned_now": sched.plan.get(ch.slug, {}),
             "skipped_today": next((why for name, why in sched.skipped if name == ch.name), ""),
+            "upload_block": channel_upload_block(s, ch.slug),
         })  # fmt: skip
     active = [c for c in cards if c["enabled"] and not c["paused_reason"]]
     return {
@@ -160,16 +162,16 @@ def channel_page(s: Settings, slug: str) -> dict:
 
     days = defaultdict(lambda: {"made": 0, "published": 0})
     for v in vids:
-        d = v.created_at.date().isoformat()
+        d = db.ist_date(v.created_at)
         if v.created_at.replace(tzinfo=now.tzinfo) >= now - timedelta(days=14):
             days[d]["made"] += 1
         p = pubs.get(v.id)
         if p and p.published_at and p.published_at.replace(tzinfo=now.tzinfo) >= now - timedelta(days=14):
-            days[p.published_at.date().isoformat()]["published"] += 1
+            days[db.ist_date(p.published_at)]["published"] += 1
     timeline = [
         {
-            "day": (now - timedelta(days=13 - i)).date().isoformat()[5:],
-            **days[(now - timedelta(days=13 - i)).date().isoformat()],
+            "day": db.ist_date(now - timedelta(days=13 - i))[5:],
+            **days[db.ist_date(now - timedelta(days=13 - i))],
         }
         for i in range(14)
     ]

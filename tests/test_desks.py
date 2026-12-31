@@ -257,3 +257,43 @@ def test_a_compare_table_needs_every_compared_thing_named_in_the_line():
     )
     line = "देखो, बैंक सारा कैश तिजोरी में भरकर नहीं रखते, बल्कि उसे दूसरों को लोन पर देते हैं।"
     assert tidy(table, line).kind != "compare"
+
+
+def test_slides_drawn_at_the_same_time_never_share_a_chrome_profile(tmp_path, monkeypatch):
+    """Live case: two slides drawn in parallel shared slides/.chrome and the second Chrome exited."""
+    from src.render import slides
+
+    used = []
+
+    def fake_shoot(html, out, size, profile=None):
+        used.append((out.parent, profile))
+        out.write_bytes(b"x" * 2000)
+        return out
+
+    monkeypatch.setattr(slides, "shoot", fake_shoot)
+    a, b = tmp_path / "s1_states", tmp_path / "s2_states"
+    for w in (a, b):
+        w.mkdir()
+        slides._shoot_all(["<p>1</p>", "<p>2</p>"], w, (1080, 1920))
+    assert all(profile.parent == work for work, profile in used)  # each slide has its own profiles
+    assert not {p for w, p in used if w == a} & {p for w, p in used if w == b}
+
+
+def test_a_slide_state_gets_one_retry_with_a_fresh_profile(tmp_path, monkeypatch):
+    from src.media import MediaError
+    from src.render import slides
+
+    calls = []
+
+    def flaky(html, out, size, profile=None):
+        calls.append(profile)
+        if len(calls) == 1:
+            raise MediaError("Chrome didn't draw s0.png")
+        out.write_bytes(b"x" * 2000)
+        return out
+
+    monkeypatch.setattr(slides, "shoot", flaky)
+    work = tmp_path / "s_states"
+    work.mkdir()
+    assert slides._shoot_all(["<p>1</p>"], work, (1080, 1920))[0].exists()
+    assert len(calls) == 2

@@ -52,6 +52,11 @@ EDITABLE: dict[str, tuple[str, str, str]] = {
     ),
     "work_minutes_long": ("Mac minutes per long video", "float", ""),
     "ollama_model": ("AI brain (Ollama model)", "str", "e.g. qwen3:8b — must be pulled in Ollama"),
+    "ollama_idle_minutes": (
+        "Unload the AI brain after idle minutes",
+        "float",
+        "Frees ~8 GB this long after the last AI step (2 = soon; 10 = Ollama's usual)",
+    ),
     "trend_interval_hours": (
         "Hours between trend scans",
         "float",
@@ -80,12 +85,42 @@ EDITABLE: dict[str, tuple[str, str, str]] = {
         "Only if you put tracks in data/music/; −24 is subtle",
     ),
 }
+# When a change takes effect. Settings in .env are read when a process starts, so "next" = from the next cycle.
+# "locked" settings would change a step half-way (the Mac writer model, voice checks, how videos are drawn):
+# they can't be changed while a cycle is running (the portal greys them out, the API answers 409).
+APPLIES: dict[str, str] = {
+    "niche": "next",
+    "youtube_privacy": "next",
+    "presenter_mode": "locked",
+    "daily_compute_hours": "next",
+    "hindi_polish": "next",
+    "research_enabled": "next",
+    "upload_backlog_limit": "next",
+    "work_minutes_short": "next",
+    "work_minutes_long": "next",
+    "ollama_model": "locked",
+    "trend_interval_hours": "next",
+    "max_wer": "locked",
+    "hi_max_wer": "locked",
+    "allow_security_education": "next",
+    "description_ai_disclosure": "next",
+    "onscreen_ai_label": "locked",
+    "background_music_volume": "locked",
+}
+
+
+class Locked(ValueError):
+    """A locked setting was changed while a cycle is running."""
+
+
 SECRET_KEYS = {
     "youtube_api_key",
     "pixabay_api_key",
     "pexels_api_key",
     "telegram_bot_token",
     "telegram_chat_id",
+    "gemini_api_key",
+    "groq_api_key",
 }
 
 
@@ -98,12 +133,25 @@ def current() -> Settings:
     return get_settings()
 
 
+def run_state(s: Settings | None = None) -> dict:
+    from src import progress
+
+    s = s or current()
+    return progress.run_state(s.data_path, s.videos_path)
+
+
 def read() -> dict[str, Any]:
     s = current()
+    state = run_state(s)
     fields = []
     for key, (label, kind, help_) in EDITABLE.items():
-        fields.append({"key": key, "label": label, "kind": kind, "help": help_, "value": getattr(s, key)})
+        applies = APPLIES.get(key, "next")
+        fields.append({
+            "key": key, "label": label, "kind": kind, "help": help_, "value": getattr(s, key),
+            "applies": applies, "locked": applies == "locked" and state["running"],
+        })  # fmt: skip
     return {
+        "run": state,
         "fields": fields,
         "secrets": {k: bool(getattr(s, k, "")) for k in sorted(SECRET_KEYS)},  # set / not set only
     }
@@ -122,7 +170,12 @@ def update(changes: dict[str, Any]) -> dict[str, Any]:
     unknown = set(changes) - set(EDITABLE)
     if unknown:
         raise ValueError(f"not editable here: {', '.join(sorted(unknown))}")
-    base = current().model_dump()
+    s = current()
+    base = s.model_dump()
+    locked = sorted(k for k, v in changes.items() if APPLIES.get(k) == "locked" and v != base.get(k))
+    if locked and run_state(s)["running"]:
+        names = ", ".join(EDITABLE[k][0] for k in locked)
+        raise Locked(f"a cycle is running — {names} can be changed when it finishes")
     candidate = {**base, **changes}
     validated = Settings.model_validate(
         {k: v for k, v in candidate.items() if k in Settings.model_fields}, strict=False

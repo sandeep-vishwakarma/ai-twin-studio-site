@@ -24,6 +24,15 @@ INTERMEDIATE = (
     if os.environ.get("AITWIN_SOFT_ENCODE")
     else ["-c:v", "h264_videotoolbox", "-b:v", "12M"]
 )
+# The final encode (captions burned in) also uses the hardware encoder, at a high bitrate: YouTube
+# re-encodes every upload, and VideoToolbox is ~5x faster than libx264 -preset medium on this Mac.
+FINAL = (
+    ["-c:v", "libx264", "-preset", "medium", "-crf", "20"]
+    if os.environ.get("AITWIN_SOFT_ENCODE")
+    else ["-c:v", "h264_videotoolbox", "-b:v", "14M", "-maxrate", "20M", "-bufsize", "28M",
+          "-profile:v", "high", "-pix_fmt", "yuv420p"]
+)  # fmt: skip
+FIT_WORKERS = 3  # clips fitted at the same time (each is its own ffmpeg process)
 SIZES = {"short": (1080, 1920), "long": (1920, 1080)}
 AI_LABEL = "AI-generated voice · stock footage"
 
@@ -173,14 +182,18 @@ def logo_box(size: tuple[int, int]) -> tuple[int, int, int]:
     return side, round(w * 0.04), round(h * (0.045 if portrait else 0.04)) - round(side * 0.12)
 
 
-def music_track(music_dir: Path, seed: int) -> Path | None:
-    """A background track from data/music/ (your own royalty-free files), chosen per video."""
-    if not music_dir.is_dir():
-        return None
-    tracks = sorted(
-        p for p in music_dir.iterdir() if p.suffix.lower() in (".mp3", ".m4a", ".wav", ".aac", ".ogg")
-    )
-    return tracks[seed % len(tracks)] if tracks else None
+MUSIC_EXT = (".mp3", ".m4a", ".wav", ".aac", ".ogg")
+
+
+def music_track(music_dir: Path, seed: int, slug: str = "") -> Path | None:
+    """A background track, chosen per video: the channel's own data/music/<slug>/ folder if it has
+    tracks, otherwise the shared files directly in data/music/ (your own royalty-free files)."""
+    for folder in ([music_dir / slug] if slug else []) + [music_dir]:
+        if folder.is_dir():
+            tracks = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in MUSIC_EXT)
+            if tracks:
+                return tracks[seed % len(tracks)]
+    return None
 
 
 FIT_FG_SHARE = 0.45  # a horizontal clip in a vertical video fills 45% of the height, over a blurred copy
@@ -247,9 +260,43 @@ def normalise_clip(src: Path, seconds: float, size: tuple[int, int], out: Path) 
     return out
 
 
+TARGET_LUFS = -14.0  # YouTube plays everything at about −14 LUFS and never turns quiet uploads up
+VOICE_COMP = "acompressor=threshold=0.125:ratio=3:attack=5:release=120:knee=4"  # gentle speech levelling
+
+
+def voice_loudnorm(voice: Path) -> str:
+    """Filter that brings the narration to YouTube's loudness with one measured, linear gain (so the
+    voice never pumps); the limiter after the mix catches the few peaks it pushes over."""
+    import re as _re
+
+    try:
+        proc = run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(voice), "-af", f"{VOICE_COMP},ebur128", "-f", "null", "-"])  # fmt: skip
+        found = _re.findall(r"I:\s+(-?[\d.]+) LUFS", proc.stderr)
+        measured = float(found[-1])
+    except (MediaError, IndexError, ValueError):
+        return "aresample=48000"
+    if measured <= -69:  # silence (ebur128 floors at −70): nothing to normalise
+        return "aresample=48000"
+    gain = max(-12.0, min(12.0, TARGET_LUFS - measured))
+    return f"{VOICE_COMP},volume={gain:.2f}dB,aresample=48000"
+
+
+def fit_shot(src: Path | list[Path], seconds: float, size: tuple[int, int], out: Path) -> Path:
+    """One shot of `seconds`: a single clip, or several clips sharing the time equally (faster pace)."""
+    if not isinstance(src, list):
+        return normalise_clip(Path(src), seconds, size, out)
+    parts = [normalise_clip(Path(c), seconds / len(src), size, out.with_name(f"{out.stem}_{n}.mp4"))
+             for n, c in enumerate(src)]  # fmt: skip
+    listing = out.with_suffix(".txt")
+    listing.write_text("".join(f"file '{q.name}'\n" for q in parts))
+    run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
+         "-i", str(listing), "-c", "copy", str(out)])  # fmt: skip
+    return out
+
+
 def render_video(
     item_dir: Path,
-    clips: list[Path],
+    clips: list[Path | list[Path]],
     fmt: str,
     label: str = AI_LABEL,
     font: str = "Arial Black",
@@ -260,9 +307,12 @@ def render_video(
     music_db: float = -24.0,
     on_progress: Callable[[int, int, str], None] | None = None,
     presenter=None,
+    chapters: list[tuple[float, str]] | None = None,
+    language: str = "hi",
 ) -> Path:
     """Builds item_dir/final.mp4 from timeline.json, voice.wav, words.json and one clip per segment.
-    `presenter` (src.render.presenter.Presenter) puts your cut-out in the bottom corner, under the captions."""
+    `presenter` (src.render.presenter.Presenter) puts your cut-out in the bottom corner, under the captions;
+    a src.render.talking.Prepared puts your lip-synced face in a circle (Shorts: top-left)."""
     timeline = json.loads((item_dir / "timeline.json").read_text())
     words = [Word(**w) for w in json.loads((item_dir / "words.json").read_text())]
     durations = segment_durations(timeline)
@@ -274,11 +324,15 @@ def render_video(
     if work.exists():
         shutil.rmtree(work)
     work.mkdir()
-    pieces = []
-    for i, (c, d) in enumerate(zip(clips, durations, strict=True)):
-        if on_progress:
-            on_progress(i, len(clips), "fitting clips")
-        pieces.append(normalise_clip(c, d, size, work / f"shot_{i:03d}.mp4"))
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    pieces: list[Path] = [work / f"shot_{i:03d}.mp4" for i in range(len(clips))]
+    with ThreadPoolExecutor(max_workers=FIT_WORKERS) as pool:  # several ffmpeg fits at once, same order
+        jobs = [pool.submit(fit_shot, c, d, size, pieces[i]) for i, (c, d) in enumerate(zip(clips, durations, strict=True))]  # fmt: skip
+        for done, job in enumerate(as_completed(jobs)):
+            job.result()  # re-raises a failed fit
+            if on_progress:
+                on_progress(done, len(clips), "fitting clips")
     if on_progress:
         on_progress(len(clips), len(clips), "encoding final video with captions")
     (work / "shots.txt").write_text("".join(f"file '{p.name}'\n" for p in pieces))
@@ -286,9 +340,12 @@ def render_video(
          "-i", str(work / "shots.txt"), "-c", "copy", str(work / "visuals.mp4")])  # fmt: skip
 
     overlay = None
-    if presenter is not None:
-        from src.render import presenter as pres
+    from src.render import presenter as pres
+    from src.render import talking
 
+    if isinstance(presenter, talking.Prepared):  # your lip-synced face in a circle
+        overlay = talking.build_overlay(presenter, size, timeline["duration"])
+    elif presenter is not None:
         overlay = pres.build_overlay(
             presenter,
             timeline,
@@ -298,13 +355,23 @@ def render_video(
             intro_index=(brand or {}).get("intro_index"),
         )
     subs = labelled_captions(words, size, timeline["duration"], label, font)
-    if overlay and size[0] > size[1]:  # long videos: the word captions move left, clear of the presenter
+    if overlay and size[0] > size[1] and isinstance(presenter, talking.Prepared):
+        # long videos: the face circle is bottom-left, so the word captions keep clear of it on the left
+        subs.styles["Default"].marginl = overlay.x + overlay.width + round(size[0] * 0.01)
+        subs.styles["Default"].marginr = round(size[0] * 0.04)
+    elif overlay and size[0] > size[1]:  # long videos: the word captions move left, clear of the presenter
         subs.styles["Default"].marginr = size[0] - overlay.x + round(size[0] * 0.02)
         subs.styles["Default"].marginl = round(size[0] * 0.04)
     if brand:  # end card: the call to action plus the channel name and handle
         tag = " · ".join(x for x in (brand["name"], brand.get("handle", "")) if x)
         cta = f"{cta}\\N{tag}" if cta else tag
         add_branding(subs, size, timeline, font, brand)
+    if chapters:  # long videos: chapter title cards + the current chapter in the corner
+        from src.render.storyline import add_chapter_marks
+
+        add_chapter_marks(
+            subs, size, chapters, timeline["duration"], font, (brand or {}).get("color", "#FFD400"), language
+        )
     add_overlays(subs, size, timeline["duration"], font, hook, cta).save(str(work / "captions_final.ass"))
     out = item_dir / "final.mp4"
     # The filter-graph syntax treats ':' and '\\' in paths specially, so escape them.
@@ -322,7 +389,7 @@ def render_video(
         base = "[pv]"
         next_input += 1
     graph += f"{base}ass={ass_path}[v]"
-    audio = "1:a"
+    audio = "[a]"
     if brand and brand.get("logo") and Path(brand["logo"]).is_file():  # channel logo next to the name
         side, x, y = logo_box(size)
         inputs += ["-i", brand["logo"]]
@@ -331,16 +398,22 @@ def render_video(
             f"colorchannelmixer=aa=0.9[lg];[vs][lg]overlay={x}:{y}:format=auto[v]"
         )
         next_input += 1
+    # The voice is brought to YouTube's loudness first (measured, linear), at 48 kHz; a limiter at the
+    # end keeps every peak under −1 dBFS so nothing clips.
+    graph += f";[1:a]{voice_loudnorm(item_dir / 'voice.wav')}[vn]"
     if music:  # music ducks under the voice (sidechain), then mixes in quietly
         inputs += ["-stream_loop", "-1", "-i", str(music)]
         graph += (
-            f";[{next_input}:a]volume={music_db}dB,aformat=channel_layouts=mono[m];"
-            "[m][1:a]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=400[duck];"
-            "[1:a][duck]amix=inputs=2:duration=first:normalize=0[a]"
+            ";[vn]asplit[vo][vk];"
+            f"[{next_input}:a]aresample=48000,volume={music_db}dB,aformat=channel_layouts=mono,"
+            "afade=t=in:d=0.6[m];"
+            "[m][vk]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=400[duck];"
+            "[vo][duck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.89:attack=3:release=60:level=false[a]"
         )
-        audio = "[a]"
+    else:
+        graph += ";[vn]alimiter=limit=0.89:attack=3:release=60:level=false[a]"
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *inputs, "-filter_complex", graph,
-           "-map", "[v]", "-map", audio, "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+           "-map", "[v]", "-map", audio, *FINAL,
            "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)]  # fmt: skip
     feeder = pres.feed(overlay, fifo) if overlay else None
     try:

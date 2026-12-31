@@ -1,8 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
-  Activity, Bot, Brain, ChevronsUpDown, Command, Factory, Film, Flame, Gauge, LayoutDashboard, Library as LibraryIcon,
-  LineChart, Moon, Pause, Play, Rocket, Search, Settings as SettingsIcon, Sun, Tv, Zap,
+  Activity, Bot, Brain, ChevronsUpDown, Clapperboard, Command, Factory, Film, Flame, Gauge, LayoutDashboard, Library as LibraryIcon, LineChart, Moon, Pause, Play, Rocket, Search, Settings as SettingsIcon, Sparkles, Sun, Tv, Zap,
 } from "lucide-react";
 import { useAction, useApi } from "../api.js";
 import { ChannelAvatar, StateDot, useChannels } from "./channels.jsx";
@@ -28,15 +27,17 @@ export function useTheme() {
 
 // ---------- navigation ----------
 export const NAV = [
+  { group: "Production", items: [
+    { to: "/production", label: "Production line", icon: Factory },
+    { to: "/feed", label: "Shorts feed", icon: Clapperboard },
+    { to: "/content", label: "Posts & videos", icon: Film },
+    { to: "/ai", label: "AI writer", icon: Sparkles },
+    { to: "/library", label: "Topic library", icon: LibraryIcon },
+  ] },
   { group: "Network", items: [
     { to: "/", label: "Overview", icon: LayoutDashboard, end: true },
     { to: "/channels", label: "Channels", icon: Tv, end: true },
     { to: "/analytics", label: "Analytics", icon: LineChart },
-  ] },
-  { group: "Production", items: [
-    { to: "/production", label: "Production line", icon: Factory },
-    { to: "/content", label: "Posts & videos", icon: Film },
-    { to: "/library", label: "Topic library", icon: LibraryIcon },
   ] },
   { group: "Intelligence", items: [
     { to: "/reels", label: "Trending reels", icon: Zap },

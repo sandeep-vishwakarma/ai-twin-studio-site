@@ -64,9 +64,18 @@ def test_planning_fills_each_language_lane(make_ctx, settings):
     from tests.fakes import FakeLLM
 
     llm = FakeLLM(ContentPlan=[make_plan(), make_plan()])
-    result = PlanningAgent(make_ctx(llm=llm)).run()
-    assert result.produced == 2
-    assert "Indian viewers" in llm.calls[0][1][0]["content"]  # Daily News World (aiguru-hi) is priority 1, planned first
+    agent = PlanningAgent(make_ctx(llm=llm))
+    assert agent.run().produced == 1  # rotation: one channel's batch at a time
+    assert (
+        "Indian viewers" in llm.calls[0][1][0]["content"]
+    )  # Daily News World (aiguru-hi) is priority 1, planned first
+    assert agent.run().produced == 0  # its batch is still being made
+    with db.session(settings.db_path) as ses:
+        for v in ses.exec(db.select(db.Video)).all():
+            v.status = db.VideoStatus.rendered  # made: the next channel's turn
+            ses.add(v)
+        ses.commit()
+    assert agent.run().produced == 1
     with db.session(settings.db_path) as ses:
         assert sorted(v.language for v in ses.exec(db.select(db.Video)).all()) == ["en", "hi"]
 

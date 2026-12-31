@@ -1,6 +1,6 @@
 import { Link } from "react-router-dom";
 import { AlertTriangle, Check, CheckCircle2, Loader2, Play, X, XCircle } from "lucide-react";
-import { Bar, BarChart, CartesianGrid, Cell, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { fileUrl, useAction, useApi } from "../api.js";
 import { Ago, Empty, Format, Loading, Status, tooltipProps } from "../components/ui.jsx";
 import { ProductionCard } from "../components/production.jsx";
@@ -101,6 +101,28 @@ export default function Dashboard() {
               </div>
             </section>
           </div>
+
+          <section className="card">
+            <div className="label mb-3">Published per day (last 14 days)</div>
+            <div className="h-80">
+              {stats.data?.published_by_day ? (
+                <ResponsiveContainer>
+                  <ComposedChart data={stats.data.published_by_day}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="day" fontSize={11} />
+                    <YAxis allowDecimals={false} fontSize={11} width={24} />
+                    <Tooltip {...tooltipProps} />
+                    <Legend wrapperStyle={{ fontSize: 11 }} />
+                    {seriesFor(channels).filter((s) => stats.data.published_by_day.some((d) => d[s.key])).map((s) => (
+                      <Bar key={s.key} dataKey={s.key} name={s.label} stackId="p" fill={s.color} isAnimationActive={false} />
+                    ))}
+                    <Line type="monotone" dataKey="total_short" name="All Shorts" stroke="#64748b" strokeWidth={2} dot={{ r: 3 }} isAnimationActive={false} />
+                    <Line type="monotone" dataKey="total_long" name="All Long videos" stroke="#dc2626" strokeWidth={2} strokeDasharray="5 3" dot={{ r: 3 }} isAnimationActive={false} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              ) : null}
+            </div>
+          </section>
 
           <div className="grid gap-6 lg:grid-cols-2">
             <section className="card">

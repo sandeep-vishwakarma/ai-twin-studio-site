@@ -27,7 +27,7 @@ FONT_STACK = (
     "'Kohinoor Devanagari', 'Mukta', 'Noto Sans Devanagari', 'Avenir Next', 'Helvetica Neue', sans-serif"
 )
 FADE_S = 0.3
-MULTI = ("bullets", "steps", "checklist", "alert", "timeline")  # revealed item by item
+MULTI = ("bullets", "steps", "checklist", "alert", "timeline", "agenda", "recap")  # revealed item by item
 
 
 def chrome() -> str:
@@ -75,8 +75,43 @@ def _e(text: str) -> str:
     return html.escape(str(text or ""))
 
 
-def _body(scene: dict) -> str:
+SOURCE_WORDS = {"hi": ("डेस्क", "जानकारी", "स्रोत"), "en": ("Desk", "Based on", "Source")}
+
+
+def _image_uri(path: str) -> str:
+    import base64
+
+    return "data:image/png;base64," + base64.b64encode(Path(path).read_bytes()).decode()
+
+
+def _source_body(scene: dict, theme: dict) -> str:
+    """Our own article card, or a screenshot of an official page in a browser frame, with the source."""
+    desk, based, source = SOURCE_WORDS.get(theme.get("lang", "hi"), SOURCE_WORDS["en"])
+    items = scene.get("items") or []
+    label = _e(scene.get("label"))
+    if scene["kind"] == "page" and scene.get("shot"):
+        from urllib.parse import urlparse
+
+        host = _e(urlparse(scene.get("source_url", "")).hostname or "")
+        head = f'<h1 class="phead">{_e(scene.get("heading"))}</h1>' if scene.get("heading") else ""
+        return (
+            f'{head}<div class="browser u" data-u="0"><div class="bbar"><b></b><b></b><b></b>'
+            f'<span>🔒 {host}</span></div><img src="{_image_uri(scene["shot"])}"></div>'
+            f'<div class="src">{source}: {label}</div>'
+        )
+    date = f"<span>{_e(theme.get('date', ''))}</span>" if theme.get("date") else ""
+    lines = "".join(f'<p class="lede{" hl" if i == 0 else ""}">{_e(t)}</p>' for i, t in enumerate(items))
+    return (
+        f'<div class="mast"><b>{_e(theme.get("tag", ""))} {desk}</b>{date}</div>'
+        f'<div class="article u" data-u="0"><h1>{_e(scene.get("heading"))}</h1>{lines}</div>'
+        f'<div class="src">{based}: {label}</div>'
+    )
+
+
+def _body(scene: dict, theme: dict | None = None) -> str:
     kind, items = scene["kind"], scene.get("items") or []
+    if kind in ("article", "page"):
+        return _source_body(scene, theme or {})
     head = f"<h1>{_e(scene.get('heading'))}</h1>" if scene.get("heading") else ""
     if kind == "title":
         sub = f'<p class="sub u" data-u="0">{_e(items[0])}</p>' if items else ""
@@ -107,14 +142,17 @@ def _body(scene: dict) -> str:
                 else f'<li class="u" data-u="{i}"><span>{_e(it)}</span></li>'
             )
         return f'{head}<ul class="tl">{lis}</ul>'
-    marker = {"steps": "num", "checklist": "tick", "alert": "warn"}.get(kind, "dot")
+    marker = {"steps": "num", "agenda": "num", "checklist": "tick", "recap": "tick", "alert": "warn"}.get(
+        kind, "dot"
+    )
     lis = "".join(
         f'<li class="u {marker}" data-u="{i}"><i>{i + 1 if marker == "num" else ""}</i><span>{_e(it)}</span></li>'
         for i, it in enumerate(items)
     )
     if kind == "alert":
         head = f'<div class="alerthead"><i>!</i>{head}</div>'
-    return f'{head}<ul class="list">{lis}</ul>'
+    two = " two" if kind in ("agenda", "recap") and len(items) > 5 else ""  # long chapter lists: 2 columns
+    return f'{head}<ul class="list{two}">{lis}</ul>'
 
 
 CSS = """
@@ -136,6 +174,7 @@ h1{font-size:4.1rem;line-height:1.2;font-weight:800;letter-spacing:-.01em}
 .list{list-style:none;display:flex;flex-direction:column;gap:1.5rem}
 .list li{display:flex;align-items:flex-start;gap:1.5rem;font-size:3.2rem;line-height:1.3;font-weight:600}
 .list li i{flex:none;font-style:normal;width:3.4rem;height:3.4rem;margin-top:.15rem;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:2rem;font-weight:800}
+.list.two{display:grid;grid-template-columns:1fr 1fr;gap:1.4rem 3rem}.list.two li{font-size:2.7rem}
 .dot i{background:transparent}.dot i:after{content:"";width:1.1rem;height:1.1rem;border-radius:50%;background:VAR_ACCENT}
 .num i{background:VAR_ACCENT;color:#0b1020}
 .tick i{background:#22c55e;color:#04210f}.tick i:after{content:"✓"}
@@ -157,6 +196,18 @@ h1{font-size:4.1rem;line-height:1.2;font-weight:800;letter-spacing:-.01em}
 .tl li{position:relative;display:flex;flex-direction:column;gap:.3rem;font-size:3rem;font-weight:600}
 .tl li:before{content:"";position:absolute;left:-3.05rem;top:.9rem;width:1.5rem;height:1.5rem;border-radius:50%;background:VAR_ACCENT;box-shadow:0 0 0 .5rem VAR_ACCENT33}
 .tl b{color:VAR_ACCENT;font-size:2.3rem}
+.mast{display:flex;justify-content:space-between;align-items:baseline;padding-bottom:1rem;border-bottom:.35rem solid VAR_ACCENT;font-size:2.2rem;color:#cbd5e1}
+.mast b{color:VAR_ACCENT;letter-spacing:.06em;text-transform:uppercase}
+.article{display:flex;flex-direction:column;gap:1.4rem}.article h1{font-size:4.4rem;line-height:1.18}
+.lede{font-size:2.9rem;line-height:1.4;color:#e2e8f0}
+.hl{background:linear-gradient(transparent 55%,VAR_ACCENT66 55%);display:inline;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+.src{font-size:2rem;color:#94a3b8;font-weight:600}
+.phead{font-size:3.2rem}
+.browser{flex:none;height:VAR_BHpx;display:flex;flex-direction:column;border-radius:1.4rem;overflow:hidden;background:#fff;box-shadow:0 1rem 3rem rgba(0,0,0,.4)}
+.bbar{flex:none;display:flex;align-items:center;gap:.7rem;padding:.9rem 1.2rem;background:#e2e8f0;color:#334155;font-size:1.8rem}
+.bbar b{width:1.1rem;height:1.1rem;border-radius:50%;background:#94a3b8}
+.bbar span{margin-left:1rem;padding:.3rem 1.2rem;border-radius:1rem;background:#fff}
+.browser img{flex:1;min-height:0;width:100%;object-fit:cover;object-position:center center}
 .hide{visibility:hidden}
 """
 
@@ -199,22 +250,23 @@ def page(scene: dict, size: tuple[int, int], theme: dict, show: int) -> str:
     for k, v in {
         "VAR_FONT": FONT_STACK, "VAR_W": size[0], "VAR_H": size[1], "VAR_FS": lay["FS"],
         "VAR_L": lay["L"], "VAR_T": lay["T"], "VAR_CW": lay["CW"], "VAR_CH": lay["CH"],
-        "VAR_ACCENT": accent, "VAR_BG1": bg[0], "VAR_BG2": bg[1],
+        "VAR_ACCENT": accent, "VAR_BG1": bg[0], "VAR_BG2": bg[1], "VAR_BH": round(lay["CH"] * 0.66),
     }.items():  # fmt: skip
         css = css.replace(k, str(v))
     tag = f'<div class="tag">{_e(theme.get("tag", ""))}</div>' if theme.get("tag") else ""
     return (
         f'<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head><body>'
-        f'<div class="card">{tag}{_body(scene)}</div>{FIT_JS.replace("VAR_SHOW", str(show))}</body></html>'
+        f'<div class="card">{tag if scene["kind"] not in ("article", "page") else ""}{_body(scene, theme)}</div>'
+        f"{FIT_JS.replace('VAR_SHOW', str(show))}</body></html>"
     )
 
 
-def shoot(html_text: str, out: Path, size: tuple[int, int]) -> Path:
+def shoot(html_text: str, out: Path, size: tuple[int, int], profile: Path | None = None) -> Path:
     src = out.with_suffix(".html")
     src.write_text(html_text, encoding="utf-8")
     cmd = [
         chrome(), "--headless=new", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
-        "--no-first-run", "--no-default-browser-check", f"--user-data-dir={out.parent.parent / '.chrome'}",
+        "--no-first-run", "--no-default-browser-check", f"--user-data-dir={profile or out.parent.parent / '.chrome'}",
         f"--window-size={size[0]},{size[1]}", "--virtual-time-budget=1500", f"--screenshot={out}", src.as_uri(),
     ]  # fmt: skip
     out.unlink(missing_ok=True)  # never pass off an older drawing as this one
@@ -225,6 +277,36 @@ def shoot(html_text: str, out: Path, size: tuple[int, int]) -> Path:
     if done.returncode != 0 or not out.exists() or out.stat().st_size < 1000:
         raise MediaError(f"Chrome didn't draw {out.name}")
     return out
+
+
+SHOOT_WORKERS = 4  # Chrome launches at once; each needs its own profile folder
+
+
+def _shoot_all(pages: list[str], work: Path, size: tuple[int, int]) -> list[Path]:
+    """Screenshot every reveal state in parallel (each Chrome launch is ~1–2 s of mostly start-up)."""
+    import queue
+    from concurrent.futures import ThreadPoolExecutor
+
+    # The profile folders live inside this slide's own work folder: two slides drawn at the same time
+    # (post_maker draws slides in parallel) used to share slides/.chrome*, and the second Chrome exited
+    # at once — ~39% of slides failed that way and fell back to stock footage.
+    free: queue.Queue[Path] = queue.Queue()
+    for k in range(min(SHOOT_WORKERS, len(pages))):
+        free.put(work / f".chrome{k}")
+
+    def one(k: int) -> Path:
+        profile = free.get()
+        try:
+            try:
+                return shoot(pages[k], work / f"s{k}.png", size, profile)
+            except MediaError:  # one retry with a brand-new profile before the slide is given up
+                shutil.rmtree(profile, ignore_errors=True)
+                return shoot(pages[k], work / f"s{k}.png", size, profile)
+        finally:
+            free.put(profile)
+
+    with ThreadPoolExecutor(max_workers=SHOOT_WORKERS) as pool:
+        return list(pool.map(one, range(len(pages))))
 
 
 def slide_clip(
@@ -242,8 +324,12 @@ def slide_clip(
     work.mkdir(parents=True)
     try:
         texts = units(scene) or [""]
-        times = reveal_times(texts, start, seconds, words)
-        states = [shoot(page(scene, size, theme, k + 1), work / f"s{k}.png", size) for k in range(len(texts))]
+        if scene.get("all"):  # shown complete from the start (a recap's second line)
+            texts, times = [""], [0.0]
+            states = _shoot_all([page(scene, size, theme, 10_000)], work, size)
+        else:
+            times = reveal_times(texts, start, seconds, words)
+            states = _shoot_all([page(scene, size, theme, k + 1) for k in range(len(texts))], work, size)
         inputs = []
         for png in states:
             inputs += ["-loop", "1", "-t", f"{seconds:.3f}", "-i", str(png)]
